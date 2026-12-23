@@ -1259,3 +1259,125 @@ func TestHostClientInfoURL(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "http://[fe80::1%25eth0]:5000", got)
 }
+
+func TestResolverDialAddrUnixSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("dial_addr is not supported on Windows")
+	}
+	// The host name does not resolve, so the requests can only succeed over the socket.
+	const base = "dial-addr.registry.invalid"
+	hostsWithDialAddr := func(t *testing.T, mode netpolicy.Mode, opts HostOptions, sock string) docker.ResolverOptions {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, base), 0755); err != nil {
+			t.Fatal(err)
+		}
+		hostTOML := fmt.Sprintf("[host.\"http://%s\"]\n  capabilities = [\"pull\", \"resolve\"]\n  dial_addr = \"unix://%s\"\n", base, sock)
+		if err := os.WriteFile(filepath.Join(dir, base, "hosts.toml"), []byte(hostTOML), 0644); err != nil {
+			t.Fatal(err)
+		}
+		opts.HostDir = HostDirFromRoot(dir)
+		return docker.ResolverOptions{Hosts: ConfigureHosts(netpolicy.WithMode(context.Background(), mode), opts)}
+	}
+	// t.TempDir embeds the test name, which can exceed the 104-byte socket
+	// path limit on macOS, so keep socket paths short.
+	shortSockPath := func(t *testing.T, name string) string {
+		dir, err := os.MkdirTemp("", "uds")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(dir) })
+		return filepath.Join(dir, name)
+	}
+	// Screen like ctr does: wrapping replaces the transport's dialer with a
+	// TCP one, so dial_addr hosts must not reach this hook.
+	callscreenHostHook := HostOptions{UpdateHostClient: func(info HostClientInfo, client *http.Client) error {
+		policy, err := callscreen.New(callscreen.WithTarget(info.URL()), callscreen.WithDialer(info.Dialer))
+		if err != nil {
+			return err
+		}
+		rt, err := policy.Wrap(client.Transport)
+		if err != nil {
+			return err
+		}
+		client.Transport = rt
+		return nil
+	}}
+	// Wrapping in UpdateClient, as docs/destination-policy.md describes for a
+	// policy shared by every host, would also go over TCP, so it must fail.
+	callscreenClientHook := HostOptions{UpdateClient: func(client *http.Client) error {
+		tr, ok := client.Transport.(*http.Transport)
+		if !ok {
+			return nil
+		}
+		policy, err := callscreen.New(callscreen.WithDialer(&net.Dialer{}))
+		if err != nil {
+			return err
+		}
+		rt, err := policy.Wrap(tr)
+		if err != nil {
+			return err
+		}
+		client.Transport = rt
+		return nil
+	}}
+	// pkg/httpdbg wraps the transport and exposes it through Unwrap, so the
+	// socket is still used.
+	httpdbgClientHook := HostOptions{UpdateClient: func(client *http.Client) error {
+		httpdbg.DumpRequests(context.Background(), client, io.Discard)
+		return nil
+	}}
+	serve := func(t *testing.T, h http.Handler) (string, func()) {
+		sock := shortSockPath(t, "reg.sock")
+		l, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := httptest.NewUnstartedServer(h)
+		s.Listener = l
+		s.Start()
+		return sock, s.Close
+	}
+
+	for _, tc := range []struct {
+		description   string
+		mode          netpolicy.Mode
+		opts          HostOptions
+		missingSocket bool
+		expected      bool   // pull succeeds over the socket
+		expectedErr   string // substring of the Resolve error when expected is false
+	}{
+		{description: "unscreened", mode: netpolicy.ModeDisabled, expected: true},
+		{description: "screening enforced bypasses policy", mode: netpolicy.ModeEnforce, expected: true},
+		{description: "screening report-only bypasses policy", mode: netpolicy.ModeReportOnly, expected: true},
+		{description: "callscreen UpdateHostClient skipped", mode: netpolicy.ModeDisabled, opts: callscreenHostHook, expected: true},
+		{description: "httpdbg UpdateClient keeps socket", mode: netpolicy.ModeDisabled, opts: httpdbgClientHook, expected: true},
+		{description: "httpdbg UpdateClient keeps socket when screened", mode: netpolicy.ModeEnforce, opts: httpdbgClientHook, expected: true},
+		{description: "callscreen UpdateClient rejected", mode: netpolicy.ModeDisabled, opts: callscreenClientHook, expectedErr: "replaced the Unix socket transport"},
+		{description: "callscreen UpdateClient rejected when screened", mode: netpolicy.ModeEnforce, opts: callscreenClientHook, expectedErr: "replaced the Unix socket transport"},
+		{description: "unscreened nonexistent socket", mode: netpolicy.ModeDisabled, missingSocket: true},
+		{description: "screening enforced nonexistent socket", mode: netpolicy.ModeEnforce, missingSocket: true},
+		{description: "screening report-only nonexistent socket", mode: netpolicy.ModeReportOnly, missingSocket: true},
+		{description: "callscreen UpdateHostClient nonexistent socket", mode: netpolicy.ModeDisabled, opts: callscreenHostHook, missingSocket: true},
+	} {
+		t.Run(tc.description, func(t *testing.T) {
+			if tc.expected {
+				runBasicTest(t, "testname", func(h http.Handler) (string, docker.ResolverOptions, func()) {
+					sock, closeFn := serve(t, h)
+					return base, hostsWithDialAddr(t, tc.mode, tc.opts, sock), closeFn
+				})
+				return
+			}
+			sock := shortSockPath(t, "missing.sock")
+			if !tc.missingSocket {
+				var closeFn func()
+				sock, closeFn = serve(t, http.NotFoundHandler())
+				defer closeFn()
+			}
+			resolver := docker.NewResolver(hostsWithDialAddr(t, tc.mode, tc.opts, sock))
+			_, _, err := resolver.Resolve(context.Background(), base+"/testname:latest")
+			if err == nil || !strings.Contains(err.Error(), tc.expectedErr) {
+				t.Fatalf("Resolve error = %v, expected an error containing %q", err, tc.expectedErr)
+			}
+		})
+	}
+}
