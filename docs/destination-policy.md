@@ -28,6 +28,7 @@ Requests must use `https` unless the registry endpoint uses `http` or the image 
 
 - **Per-operation scope:** Destination policy state is created per CRI pull and per Transfer RPC. A registry hostname's recorded IP address class applies only to that operation.
 - **Proxies:** Requests routed through a configured HTTP, HTTPS, or SOCKS5 (`socks5://` and `socks5h://`) proxy receive scheme checks only because the proxy opens the destination connection. Proxied requests leave the registry hostname's IP address class unrecorded.
+- **Unix socket hosts:** Hosts with a `hosts.toml` [`dial_addr`](./hosts.md#dial_addr-field) are not screened. Every connection from such a host's client, including token requests and redirects, goes to the configured Unix socket, so there is no IP address to classify. The process serving the socket is responsible for where those requests go.
 - **Error mapping:** Requests denied directly by the destination policy fail with gRPC `FailedPrecondition` on Transfer and CRI endpoints. Fallback paths (such as digest pulls falling back from `/manifests/` to `/blobs/`, image-supplied layer URL fallback, or multi-host mirror fallback) may return gRPC `NotFound` or another fallback error.
 
 ### Image-Supplied Layer URLs
@@ -263,6 +264,8 @@ hostOpts := config.HostOptions{
 ```
 
 The policy in this sample uses the `Timeout` of the `net.Dialer` passed to `callscreen.WithDialer` for every connection and does not apply a `dial_timeout` set for a host in `hosts.toml`. To apply a host's `dial_timeout`, use the `UpdateHostClient` sample above. For an example, see `cmd/ctr/commands/resolver.go`. `cmd/containerd-stress/resolver.go` is an example of `UpdateHostClient` in a program that does not read `hosts.toml`.
+
+`UpdateHostClient` is not called for hosts with a `hosts.toml` [`dial_addr`](./hosts.md#dial_addr-field). Wrapping such a host's transport with a `callscreen.Policy` in `UpdateClient` would dial TCP instead of the Unix socket, so `ConfigureHosts` returns an error unless the transport set by `UpdateClient` still reaches the socket transport through `Unwrap() http.RoundTripper`.
 
 Keep these `callscreen` transport requirements in mind when calling `Policy.Wrap`:
 
