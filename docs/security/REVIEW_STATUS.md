@@ -33,7 +33,7 @@
 | :-- | :--- | :--- | :--- |
 | 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` full run pending; govulncheck/gosec not installed |
 | 1 | Tracks 1–4 (untrusted-input surfaces) | **Done** | Track 1 findings: SR-1-001, SR-1-002 (hardening); Tracks 2–4: no vulnerability candidates — Track 2 all fixes verified present; Track 3 restore surface removed from tree (3 CVE-2026-* sinks gone); Track 4 SSRF screening default-enforced (callscreen/netpolicy). Fixes for SR-1-001/SR-1-002 proposed in fork PRs #2/#3 |
-| 2 | Tracks 5–7 (daemon, runtime, storage) | **In progress** | Track 5 complete — no vulnerability candidates (CVE-2020-15257 pattern absent daemon-side; RUN-003 confined to operator config; §8). Tracks 6–7 pending. |
+| 2 | Tracks 5–7 (daemon, runtime, storage) | **In progress** | Tracks 5–6 complete — no vulnerability candidates (CVE-2020-15257 absent; RUN-003 operator-only; CVE-2024-25621 fix+migration present; metadata-bomb bounded 4096 B/label; §8–§9). Track 7 pending. |
 | 3 | Tracks 8–9 + summary report (D3) | Not started | |
 | V | Deferred verification of queued candidates | Not started | Populated as findings are queued |
 
@@ -217,20 +217,27 @@
 
 | Item | Focus (plan §7 Track 6) | Status | Notes / observations |
 | :--- | :--- | :--- | :--- |
-| T6.1 | State dir/file permission creation (CVE-2024-25621) | Not started | |
-| T6.2 | Socket/endpoint permission enforcement; metrics/debug defaults off | Not started | |
-| T6.3 | Events: subscriber limits; serialization amplification | Not started | |
-| T6.4 | gRPC services (Class 1): unexpected-EoP-only review per root-equivalence | Not started | |
-| T6.5 | BoltDB oversized label/extension DoS; limit checks | Not started | |
-| T6.6 | Content store: write-time digest verify; fs-verity; read path; lease/GC residue | Not started | |
-| T6.7 | Namespace propagation; cross-namespace leakage | Not started | |
+| T6.1 | State dir/file permission creation (CVE-2024-25621) | **Done** | Daemon: root `MkdirAllWithACL 0700` + **migration `Chmod 0700`** for pre-existing dirs, state `0711`, temp dir `0700` + migration chmod (`cmd/containerd/server/server.go:71-94`). CRI state dir `<state>/io.containerd.grpc.v1.cri` `0700` + migration chmod with explicit comment (plugins/cri/runtime/plugin.go:82-88 — the CVE-2024-25621 fix). Snapshotter roots: overlay/native/erofs/blockfile/btrfs `0700`, devmapper `0750`; per-snapshot `fs 0755`/`work 0711` inside 0700 roots (rootfs mount points). Bolt: metadata db `0644`, devmapper/mount dbs `0600`. CRI: container/sandbox dirs `0755` under 0700 ancestors, checkpoint dirs `0700`, container logs `0640` with `O_NOFOLLOW` (helpers_linux.go:63). Inner-dir permissive modes (content `0755`, ingest `0777`, bolt `0644`) are gated by the 0700 data root — see 9.3 observations. |
+| T6.2 | Socket/endpoint permission enforcement; metrics/debug defaults off | **Done** | gRPC + ttrpc + debug (unix) endpoints all via `sys.GetLocalListener`: socket `Chmod 0660` + `Chown(uid,gid)` (configurable, default root), parent `MkdirAll 0770` (`pkg/sys/socket_unix.go:46-77`). Debug server: off by default (`ErrSkipPlugin` when address empty; plugins/server/debug/plugin.go:51-53); unix path → 0660 listener, TCP address → plaintext HTTP (operator opt-in). Metrics: off by default (same pattern, metrics/plugin.go:44-46); TCP plaintext when enabled. TCP gRPC endpoint: config opt-in; TLS when certs configured (plaintext possible if operator omits); only services implementing `RegisterTCP` are exposed (not the full API). |
+| T6.3 | Events: subscriber limits; serialization amplification | **Done** | CORE-004 is Non-Vuln per threat model §188-193 (socket access = authorized client, §2.4 exclusion). Controls confirmed: publishers never block (per-subscriber go-events Queue buffers, exchange.go:131-160); CRI container-events queue is time-bounded with discard (`eventq.New(5*time.Minute, …)`, service.go:244). Residual (documented): general events subscriber queues are unbounded per slow subscriber and filter count is unlimted — authorized-client capability only (root-equivalent client can equally pull images to exhaust disk). |
+| T6.4 | gRPC services (Class 1): unexpected-EoP-only review per root-equivalence | **Done** | Stance applied: all services reachable only via the 0660 socket / opt-in TCP; ttrpc endpoint serves **only** the events ttrpc service (sole `RegisterTTRPC` implementor). Requests bounded by `DefaultMaxRecvMsgSize` 16 MiB (defaults.go:22). No unexpected EoP found beyond authorized-client capability; container extensions are size-unbounded at the metadata layer but bounded by the 16 MiB request cap (Class 1 — same capability as disk exhaustion via pull). |
+| T6.5 | BoltDB oversized label/extension DoS; limit checks | **Done** | `labels.Validate` (4096 B key+value, pkg/labels/validate.go:33-42) enforced at **all four** metadata stores: containers (core/metadata/containers.go:336), content (content.go:811), images (images.go:353), snapshots (`validateSnapshot` on Prepare/Commit/Update, snapshot.go:207,314,537,854). IDs capped at 76 chars (`identifiers`). The Class 2 image path (manifest annotations → snapshot labels via `layerSnapshotLabels`) hits `validateSnapshot` — metadata-bomb bounded at 4096 B/label; label count bounded by manifest size (fetcher limits, Tracks 1/4). |
+| T6.6 | Content store: write-time digest verify; fs-verity; read path; lease/GC residue | **Done** | Commit-time verification: incremental digester on write + re-hash fallback when opened without a digest; mismatch → `ErrFailedPrecondition` (writer.go:117-135). fs-verity: `IsSupported(root)` at store init, `Enable` at publish (`finalize`, store.go:668-690); failure is warn-only but blob is still chmod'd read-only (`mode&^0333`). Read path serves CAS blobs without re-verification (documented design). Lease/GC: unreferenced blobs GC'd, expired leases skipped (gc.go:577-578), orphaned ingest dirs aborted+removed by the GC sweep (content.go:895-991) — no residue path beyond leases' intentional lifetimes. |
+| T6.7 | Namespace propagation; cross-namespace leakage | **Done** | Namespaces are administrative, not a security boundary — documented (docs/namespaces.md:9-10; trivial for clients to switch). Events subscribers are not namespace-pinned — consistent with that model (any authorized client can also switch namespaces freely). CAS content is shared cross-namespace by design; only names/metadata are namespaced. No cross-namespace authorization exists to violate; per-namespace bolt buckets verified in metadata stores. |
 
 ### 9.2 Regression-class dispositions
 
 | Pattern | Disposition | Evidence |
 | :--- | :--- | :--- |
-| CVE-2024-25621 (world-traversable dirs) | Pending (T6.1) | |
-| CORE-002 DoS patterns (request handling) | Pending (T6.5/T6.4) | |
+| CVE-2024-25621 (world-traversable dirs) | **Fixed in-tree** (fix + migration present) | Daemon root 0700 + `Chmod` migration (server.go:71-77); CRI state dir 0700 + migration chmod (plugins/cri/runtime/plugin.go:82-88); state dir 0711 with per-plugin state under 0700 dirs; shim socket dir 0700 (T5.1 `NewSocket`); snapshotter roots 0700. All inner permissive modes gated by 0700 ancestors. |
+| CORE-002 DoS patterns (request handling) | **Bounded** (metadata-bomb class closed) | 4096 B label cap enforced at all four metadata stores incl. the Class 2 image-annotation → snapshot-label path (T6.5); request bodies bounded 16 MiB (`DefaultMaxRecvMsgSize`); IDs ≤76 chars; events queues are the documented CORE-004 residual (T6.3). |
+
+### 9.3 Observations (no findings)
+
+- Content ingest dir is `0777` (store.go:724) and the metadata bolt db is `0644` (plugins/metadata/plugin.go:184) — both gated by the 0700 data root and unreachable by non-root users; cosmetic-only divergence from the 0600/0700 ideal. (Upstream lineage: the ingest dir mode predates the v2 tree.)
+- Debug (TCP mode) and metrics endpoints serve plaintext HTTP when configured on non-local addresses — operator opt-in; document in operator guidelines if pursued upstream (Track 9 candidate note, not a finding).
+- The events exchange lacks a per-subscriber queue bound and a filter-count cap; aligned with the CORE-004 non-vuln classification, noted as residual for the summary report.
+- No vulnerability candidates from Track 6; Phase V items (permission audit script in VM, metadata-bomb PoC) remain deferred per plan decision D4.
 
 ## 10. Track 7 — Resource-exhaustion sweep (CORE-002, CRI-001)
 
