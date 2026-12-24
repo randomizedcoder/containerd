@@ -35,22 +35,22 @@ func TestRedactHostPaths(t *testing.T) {
 		{
 			name: "snapshotter state directory",
 			in:   "failed to create directory /var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/17/fs/etc: permission denied",
-			want: "failed to create directory [redacted]: permission denied",
+			want: "failed to create directory [redacted]/etc: permission denied",
 		},
 		{
 			name: "multiple paths",
 			in:   "open /var/lib/containerd/a/fs: no such file or directory, stat /var/lib/containerd/b: no such file",
-			want: "open [redacted]: no such file or directory, stat [redacted]: no such file",
+			want: "open [redacted]/fs: no such file or directory, stat [redacted]/b: no such file",
 		},
 		{
 			name: "path at message start",
 			in:   "/var/lib/containerd/io.containerd.snapshotter.v1.erofs: is a directory",
-			want: "[redacted]: is a directory",
+			want: "[redacted]/io.containerd.snapshotter.v1.erofs: is a directory",
 		},
 		{
 			name: "quoted path",
 			in:   `mkdir "/var/lib/containerd/x/y": file exists`,
-			want: `mkdir "[redacted]": file exists`,
+			want: `mkdir "[redacted]/y": file exists`,
 		},
 		{
 			name: "image metadata preserved",
@@ -66,6 +66,11 @@ func TestRedactHostPaths(t *testing.T) {
 			name: "relative path is best-effort untouched",
 			in:   "tar: snapshots/17/fs/etc/passwd: cannot open",
 			want: "tar: snapshots/17/fs/etc/passwd: cannot open",
+		},
+		{
+			name: "layer entry name kept",
+			in:   "mount callback failed on /var/lib/containerd/tmpmounts/containerd-mount2149231010: mkparent /var/lib/containerd/tmpmounts/containerd-mount2149231010/SR_1_002_POC: not a directory",
+			want: "mount callback failed on [redacted]/containerd-mount2149231010: mkparent [redacted]/SR_1_002_POC: not a directory",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

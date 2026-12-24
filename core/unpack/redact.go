@@ -19,6 +19,7 @@ package unpack
 import (
 	"context"
 	"regexp"
+	"strings"
 
 	"github.com/containerd/log"
 )
@@ -32,9 +33,19 @@ import (
 var hostPathPattern = regexp.MustCompile("(^|[\\s\"'(\\[=<,])/[^\\s\"'`(){}\\[\\]:]+")
 
 // redactHostPaths returns msg with absolute filesystem paths replaced by a
-// placeholder.
+// placeholder. The final path segment is kept: it is either the name of the
+// layer entry the unpacker choked on (image content the client already
+// knows, and the most useful thing in the message) or a daemon-internal
+// file name, neither of which discloses the node's directory layout.
 func redactHostPaths(msg string) string {
-	return hostPathPattern.ReplaceAllString(msg, "$1[redacted]")
+	return hostPathPattern.ReplaceAllStringFunc(msg, func(m string) string {
+		i := strings.IndexByte(m, '/')
+		if i < 0 {
+			return m
+		}
+		boundary, path := m[:i], m[i:]
+		return boundary + "[redacted]" + path[strings.LastIndexByte(path, '/'):]
+	})
 }
 
 // redactedError wraps an error with a message that no longer contains
