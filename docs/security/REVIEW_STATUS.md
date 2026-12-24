@@ -32,7 +32,7 @@
 | Phase | Scope (plan §12) | Status | Notes |
 | :-- | :--- | :--- | :--- |
 | 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` full run pending; govulncheck/gosec not installed |
-| 1 | Tracks 1–4 (untrusted-input surfaces) | **In progress** (Track 1 **Done**; Tracks 2–4 Not started) | Track 1 findings: SR-1-001, SR-1-002 (hardening); no vulnerability candidates |
+| 1 | Tracks 1–4 (untrusted-input surfaces) | **In progress** (Tracks 1–2 **Done**; Tracks 3–4 Not started) | Track 1 findings: SR-1-001, SR-1-002 (hardening); Track 2: no vulnerability candidates — all CVE-2026/2024/2022 fixes verified present; 1 defense-in-depth note (restart-monitor loguri sink) |
 | 2 | Tracks 5–7 (daemon, runtime, storage) | Not started | |
 | 3 | Tracks 8–9 + summary report (D3) | Not started | |
 | V | Deferred verification of queued candidates | Not started | Populated as findings are queued |
@@ -97,25 +97,33 @@
 
 | Item | Focus (plan §7 Track 2) | Status | Notes / observations |
 | :--- | :--- | :--- | :--- |
-| T2.1 | Reserved-namespace labels stripped/rejected (CVE-2026-53488 pattern) | Not started | |
-| T2.2 | Image-config values → host-side decisions (CRI-004 sinks) | Not started | |
-| T2.3 | Image-declared volumes; `nosuid`/SELinux on mounts (CVE-2022-23648 / CVE-2021-43816) | Not started | |
-| T2.4 | UID/GID parsing overflow / `runAsNonRoot` (CVE-2024-40635) | Not started | |
-| T2.5 | Spec translation fidelity (grant-no-more-than-requested) | Not started | |
-| T2.6 | Exec/attach/resize/stream goroutine lifecycle | Not started | Overlaps T7.1 |
-| T2.7 | CDI injection points → feeds Track 3 | Not started | |
+| T2.1 | Reserved-namespace labels stripped/rejected (CVE-2026-53488 pattern) | **Done** | `util.BuildLabels` (`internal/cri/util/util.go:89`) skips image-config labels in reserved namespaces — `containerd.io/` and `io.cri-containerd` (`clabels.IsReserved`, `pkg/labels/validate.go:48`) — with a warning; also size-validates each label (DoS bound). Applied on both paths: container create (`container_create.go:386`) and sandbox run (`sandbox_run.go:177`). The CVE-2026-53488 sink (restart monitor `containerd.io/restart.loguri` → `binary://` URI, `plugins/restart/change.go:52`) remains reachable only via container labels, which are stripped at source. **Defense-in-depth note:** the sink itself does not re-validate the URI scheme — if the strip ever regressed or another in-process path sets container labels, the exec sink remains (observation; no Phase V PoC warranted for hardening). |
+| T2.2 | Image-config values → host-side decisions (CRI-004 sinks) | **Done** | Full sink enumeration: (a) `Labels` → `BuildLabels` (reserved stripped, T2.1); (b) `Volumes` → `volumeMounts` (T2.3); (c) `User` → `oci.WithUser` (T2.4); (d) `WorkingDir`/`Env`/`Entrypoint`/`Cmd` → OCI process fields only (workload config by design — no containerd-internal consumer found); (e) `StopSignal` → workload stop signal only; (f) layer-descriptor annotations → snapshot labels (covered by T1.8 / SR-1-001; containerd-injected `cri.image-ref`/`cri.layer-digest` labels use the inheritable prefix but are set by the daemon for remote snapshotters — consumer is a third-party TCB plugin). No image-config value reaches a host-side privileged decision without the reserved-prefix strip or `fs.RootPath` in place. |
+| T2.3 | Image-declared volumes; `nosuid`/SELinux on mounts (CVE-2022-23648 / CVE-2021-43816) | **Done** | CVE-2022-23648 fix present: `WithVolumes` (`internal/cri/opts/container.go:113`) resolves the image-declared container path through `fs.RootPath` (symlink-safe walk) before `copyExistingContents`; destination host paths are containerd-owned (`<containerRootDir>/volumes/<random>`), never image-chosen; destination must be empty. Volume destination forced to an absolute Linux path (`volumeMounts`, container_create.go:498-507). `SelinuxRelabel: true` on image volumes (CVE-2021-43816 posture). No issue. |
+| T2.4 | UID/GID parsing overflow / `runAsNonRoot` (CVE-2024-40635) | **Done** | Fix present: `oci.WithUser` (`pkg/oci/spec_opts.go:598`) bounds uid/gid to `[0, math.MaxInt32]` with `strconv.ErrRange`-aware errors — no wraparound to 0. Both container and sandbox user paths go through it (`container_create.go:581`, `sandbox_run_linux.go:260`). `runAsNonRoot` enforcement is Kubelet-side (orchestrator domain, per threat-model CRI-003); containerd's responsibility is identity fidelity — verified. No issue. |
+| T2.5 | Spec translation fidelity (grant-no-more-than-requested) | **Done** | Bounded spot-check (Class 1 fields only; Class 2 → spec inputs enumerated in T2.2): privileged container requires privileged sandbox (fail-closed); cgroupns NODE + writable cgroups rejected for non-privileged; writable-cgroups + hostNetwork + userns rejected; masked/readonly paths applied only from CRI request (defaults cleared, container_create.go:845-860); capabilities bounded by host capability set; `WithPrivileged` clears masked paths consistently. All fail-closed combos verified in `container_create.go:780-880`. No image influence on this path. |
+| T2.6 | Exec/attach/resize/stream goroutine lifecycle | **Done** (overlaps T7.1) | CVE-2022-23471 fix present: `handleResizing` (`streaming.go:113`) selects on `ctx.Done()` with cancellable contexts at both attach and execsync call sites. CVE-2022-31030 fix present: `cappedWriter` bounds ExecSync stdout/stderr at 16 MiB (`container_execsync.go:73-79`), plus exec timeout → SIGKILL → `drainExecSyncIO` (configurable drain timeout). CVE-2025-64329 fix present: `ContainerIO.Attach` (`internal/cri/io/container_io.go:163`) pairs every group `Add` with `Remove` on both the close-channel and `ctx.Done()` paths, closes the stdin wrapper, and `wg.Wait()`s. No issue. |
+| T2.7 | CDI injection points → feeds Track 3 | **Done** | Live create path: `customopts.WithCDI(config.Annotations, config.CDIDevices)` (`container_create_linux.go:103`) — sources are CRI-request fields only (Class 1): the `CDIDevices` field and pod annotations via `cdi.ParseAnnotations` (deprecated path, logged as such). Device names resolve only against operator-managed CDI spec dirs (`cdi.Configure(WithSpecDirs)` from config, `service_linux.go:106`); unresolvable names error. No image-derived CDI path in the live flow — image-annotation smuggling was the checkpoint/restore CVE-2026-53492 (Track 3). No issue. |
 
 ### 5.2 Regression-class dispositions
 
 | Pattern | Disposition | Evidence |
 | :--- | :--- | :--- |
-| CVE-2026-53488 (reserved label → `binary://` exec) | Pending (T2.1) | |
-| CVE-2024-40635 (UID wraparound) | Pending (T2.4) | |
-| CVE-2022-23648 (image volume arbitrary read) | Pending (T2.3) | |
-| CVE-2021-43816 (hostPath SELinux bypass) | Pending (T2.3) | |
-| CVE-2025-64329 (Attach goroutine leak) | Pending (T2.6) | |
-| CVE-2022-31030 (ExecSync memory) | Pending (T2.6) | |
-| CVE-2022-23471 (terminal resize leak) | Pending (T2.6) | |
+| CVE-2026-53488 (reserved label → `binary://` exec) | **Fixed** | `BuildLabels` reserved-prefix strip + warning, both container and sandbox paths |
+| CVE-2024-40635 (UID wraparound) | **Fixed** | `WithUser` range checks, `ErrRange` handling (pkg/oci/spec_opts.go:598-690) |
+| CVE-2022-23648 (image volume arbitrary read) | **Fixed** | `fs.RootPath` in `WithVolumes`/`copyExistingContents`; containerd-owned host paths |
+| CVE-2021-43816 (hostPath SELinux bypass) | **Fixed posture** | image volumes use daemon-owned dirs with `SelinuxRelabel: true`; CRI-mount relabel handled at translation |
+| CVE-2025-64329 (Attach goroutine leak) | **Fixed** | paired Add/Remove + close channels in `ContainerIO.Attach` |
+| CVE-2022-31030 (ExecSync memory) | **Fixed** | `cappedWriter` 16 MiB + drain timeout |
+| CVE-2022-23471 (terminal resize leak) | **Fixed** | `handleResizing` ctx.Done select |
+
+### 5.3 Track 2 tooling runs
+
+| Command | Result |
+| :--- | :--- |
+| `go test -race -count=1 ./internal/cri/server/` | ok (7.4s) |
+| `go test -race -count=1 ./internal/cri/io/` | ok (1.1s) |
+| `go test -race -count=1 ./internal/cri/opts/` | ok (1.1s) |
 
 ## 6. Track 3 — Checkpoint/restore (CRI-005)
 
