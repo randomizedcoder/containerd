@@ -31,7 +31,7 @@
 
 | Phase | Scope (plan §12) | Status | Notes |
 | :-- | :--- | :--- | :--- |
-| 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` full run pending (P0.5); gosec not installed (advisory); govulncheck blocker resolved for T8.1 |
+| 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` clean (P0.5); gosec not installed (advisory); govulncheck run for T8.1 |
 | 1 | Tracks 1–4 (untrusted-input surfaces) | **Done** | Track 1 findings: SR-1-001, SR-1-002 (hardening); Tracks 2–4: no vulnerability candidates — Track 2 all fixes verified present; Track 3 restore surface removed from tree (3 CVE-2026-* sinks gone); Track 4 SSRF screening default-enforced (callscreen/netpolicy). Fixes for SR-1-001/SR-1-002 proposed in fork PRs #2/#3 |
 | 2 | Tracks 5–7 (daemon, runtime, storage) | **Done** | No vulnerability candidates across all three tracks: CVE-2020-15257 pattern absent daemon-side; RUN-003 operator-config-only; CVE-2024-25621 fix+migrations present; metadata-bomb bounded 4096 B/label at all four stores; content store digest-verified at commit with fs-verity at publish; streaming lifecycle audited with all three regression fixes verified and no new instances; ContainerLogs absent from this CRI API version. §8–§10. |
 | 3 | Tracks 8–9 + summary report (D3) | **Done** | Track 8: zero module-dependency vulns; 6 reachable stdlib findings (go1.27.4 → fixed in 1.27.5) recorded as toolchain-upgrade items; vendor tree drift-free. Track 9: docs consistency clean — no stale paths, no baseline-claim mismatches, no advisory errors. Summary report written (§15). |
@@ -45,7 +45,7 @@
 | P0.2 | Go toolchain | `go version` | Done | go1.27.3 linux/amd64 (meets `go.mod` go 1.27) |
 | P0.3 | `runc` present (Phase V / integration prerequisite) | `command -v runc` | Done | available (`/etc/profiles/per-user/das/bin/runc`) |
 | P0.4 | golangci-lint present (`make check` prerequisite) | `command -v golangci-lint` | Done | available |
-| P0.5 | `make check` full baseline run | `make check` | **Blocked** | Not yet run (long-running; schedule a dedicated run) |
+| P0.5 | `make check` full baseline run | `make check` | **Done** | Pass: `check-protos` no drift, `golangci-lint run` (GOGC=75) reports 0 issues (2026-12-24, review HEAD) |
 | P0.6 | govulncheck (T8.1 prerequisite) | `command -v govulncheck` | **Done** | Installed user-level (`/tmp/bin/govulncheck`, v1.11.0, not on PATH) and run for T8.1: 6 reachable stdlib findings, zero module-dependency findings (section 11.1) |
 | P0.7 | gosec (advisory) | `command -v gosec` | **Blocked** | Not installed — advisory only; install when needed |
 | P0.8 | `go test -race` suites (T7 methods) | `go test -race ./internal/cri/server/... ./core/unpack/... ./pkg/archive/...` | **Done** | All pass. Run per track: T1 (`pkg/archive`, `core/unpack`, `core/diff`), T2/T7.1 (`internal/cri/server`, `internal/cri/io`, `internal/cri/opts`), T4 (`internal/netpolicy`, `core/remotes/docker`, `core/transfer`) |
@@ -54,7 +54,7 @@
 
 **Blocker log (per AGENTS.md: report blockers rather than weaken checks):**
 - govulncheck blocker resolved (P0.6): installed user-level to `/tmp/bin` and run for T8.1. gosec (P0.7) remains not installed — advisory only; install when needed.
-- `make check` full run pending (P0.5) — needs a scheduled, long-running invocation.
+- Resolved: `make check` baseline run passed clean (P0.5). Only remaining tooling gap: gosec (P0.7, advisory).
 
 ## 4. Track 1 — Image pull & unpack (STORE-001/003/006)
 
@@ -381,6 +381,7 @@ and #3. One toolchain-upgrade recommendation (Go 1.27.5) recorded from govulnche
 | Tool | Result | Where |
 | :--- | :--- | :--- |
 | govulncheck v1.11.0 (reachable, symbol-level) | 0 module-dependency findings; 6 stdlib findings (go1.27.4, all fixed in go1.27.5) — toolchain-upgrade item | T8.1 |
+| make check (check-protos + golangci-lint, GOGC=75) | Pass — 0 issues | P0.5 |
 | go mod verify | All modules verified | T8.3 |
 | go mod vendor (regeneration) | Zero diff — no drift, no hand-edits | T8.3 |
 | go test -race (pkg/archive, core/unpack, core/diff, internal/cri server+io+opts, internal/netpolicy, core/remotes/docker, core/transfer) | All pass | T1, T2, T4, T7.1 |
