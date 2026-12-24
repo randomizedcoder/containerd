@@ -1,0 +1,256 @@
+# containerd Security Review — Implementation Status Record
+
+> **Fork-local working document** on branch `security/review-plan` of `randomizedcoder/containerd`.
+> Companion to `docs/security/REVIEW_PLAN.md` (rev 1.1). This record tracks implementation status
+> **against the plan** — a running account of what has and has not been done — plus the findings log
+> and, at completion, the summary report (plan deliverable D3).
+>
+> **Handling rules apply (plan §9):** suspected non-public vulnerabilities are raised privately with
+> the contributor; nothing here or in any public channel discloses weaponizable detail.
+
+---
+
+## 1. Legend
+
+**Checklist status values**
+| Value | Meaning |
+| :-- | :-- |
+| Not started | No work done yet |
+| In progress | Partially reviewed |
+| Done | Reviewed to the track's method; observations recorded in §3–§11 below |
+| N/A | Not applicable, with reason (e.g., Windows scope per plan decision D1) |
+| Deferred (V) | Moved to the Phase V verification queue (plan decision D4) |
+| Blocked | Prerequisite unavailable; blocker recorded |
+
+**Findings classes (plan §9):** Vulnerability candidate (unverified) / Vulnerability candidate
+(verified) / Hardening / Non-vulnerability (documented) / Uncertain.
+
+**Findings IDs:** `SR-<track#>-<seq>` per plan §10.
+
+## 2. Phase overview
+
+| Phase | Scope (plan §12) | Status | Notes |
+| :-- | :--- | :--- | :--- |
+| 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` full run pending; govulncheck/gosec not installed |
+| 1 | Tracks 1–4 (untrusted-input surfaces) | Not started | |
+| 2 | Tracks 5–7 (daemon, runtime, storage) | Not started | |
+| 3 | Tracks 8–9 + summary report (D3) | Not started | |
+| V | Deferred verification of queued candidates | Not started | Populated as findings are queued |
+
+## 3. Phase 0 — setup & tooling runs (plan §8)
+
+| # | Item | Command / check | Status | Result / notes |
+| :-- | :--- | :--- | :--- | :--- |
+| P0.1 | Review base commit recorded | `git rev-parse HEAD` | Done | `503480ad0` (branch `security/review-plan`, from synced fork `main` `f9bf1e34a`) |
+| P0.2 | Go toolchain | `go version` | Done | go1.27.3 linux/amd64 (meets `go.mod` go 1.27) |
+| P0.3 | `runc` present (Phase V / integration prerequisite) | `command -v runc` | Done | available (`/etc/profiles/per-user/das/bin/runc`) |
+| P0.4 | golangci-lint present (`make check` prerequisite) | `command -v golangci-lint` | Done | available |
+| P0.5 | `make check` full baseline run | `make check` | **Blocked** | Not yet run (long-running; schedule a dedicated run) |
+| P0.6 | govulncheck (T8.1 prerequisite) | `command -v govulncheck` | **Blocked** | Not installed — blocker: needs `go install golang.org/x/vuln/cmd/govulncheck@latest` or equivalent before Track 8 |
+| P0.7 | gosec (advisory) | `command -v gosec` | **Blocked** | Not installed — advisory only; install when needed |
+| P0.8 | `go test -race` suites (T7 methods) | `go test -race ./internal/cri/server/... ./core/unpack/... ./pkg/archive/...` | Not started | |
+| P0.9 | Fuzz targets smoke run (`contrib/fuzz`) | `go test -fuzz` per target | Not started | |
+| P0.10 | Governing security docs read (plan §3) | THREAT_MODEL / TRIAGE_GUIDE / OPERATOR_GUIDELINES | Done | Read in full at plan-drafting time; re-read per track when work starts |
+
+**Blocker log (per AGENTS.md: report blockers rather than weaken checks):**
+- govulncheck + gosec not installed (P0.6/P0.7). Options: install into user GOPATH (`go install ...@latest`) — permitted, user-level tooling only.
+- `make check` full run pending (P0.5) — needs a scheduled, long-running invocation.
+
+## 4. Track 1 — Image pull & unpack (STORE-001/003/006)
+
+### 4.1 Checklist status
+
+| Item | Focus (plan §7 Track 1) | Status | Notes / observations |
+| :--- | :--- | :--- | :--- |
+| T1.1 | Tar path traversal / symlink TOCTOU (CVE-2025-47290 pattern) | Not started | |
+| T1.2 | chmod/xattr/ownership escape (CVE-2021-32760 pattern) | Not started | |
+| T1.3 | Whiteouts, hardlinks, device nodes, fifos across backends | Not started | |
+| T1.4 | Decompression bombs; unbounded `io.Copy` (CVE-2023-25153 pattern) | Not started | |
+| T1.5 | Manifest/index parser ambiguity (GHSA-5j5w-g665-5m35 pattern) | Not started | |
+| T1.6 | Native EROFS layer → kernel parser (STORE-006) | Not started | |
+| T1.7 | Unpack error surfacing → info disclosure | Not started | |
+| T1.8 | Backend-specific input handling: devmapper/btrfs/blockfile (D2 full depth) | Not started | |
+
+### 4.2 Regression-class dispositions
+
+| Pattern | Disposition | Evidence |
+| :--- | :--- | :--- |
+| CVE-2025-47290 (symlink TOCTOU, 2.1.0 regression) | Pending (T1.1) | |
+| CVE-2021-32760 (chmod outside target) | Pending (T1.2) | |
+| CVE-2023-25153 (import memory exhaustion) | Pending (T1.4) | |
+| GHSA-5j5w-g665-5m35 (ambiguous manifest parsing) | Pending (T1.5) | |
+
+## 5. Track 2 — CRI plugin: Class 2 inputs & spec translation (CRI-001..004)
+
+### 5.1 Checklist status
+
+| Item | Focus (plan §7 Track 2) | Status | Notes / observations |
+| :--- | :--- | :--- | :--- |
+| T2.1 | Reserved-namespace labels stripped/rejected (CVE-2026-53488 pattern) | Not started | |
+| T2.2 | Image-config values → host-side decisions (CRI-004 sinks) | Not started | |
+| T2.3 | Image-declared volumes; `nosuid`/SELinux on mounts (CVE-2022-23648 / CVE-2021-43816) | Not started | |
+| T2.4 | UID/GID parsing overflow / `runAsNonRoot` (CVE-2024-40635) | Not started | |
+| T2.5 | Spec translation fidelity (grant-no-more-than-requested) | Not started | |
+| T2.6 | Exec/attach/resize/stream goroutine lifecycle | Not started | Overlaps T7.1 |
+| T2.7 | CDI injection points → feeds Track 3 | Not started | |
+
+### 5.2 Regression-class dispositions
+
+| Pattern | Disposition | Evidence |
+| :--- | :--- | :--- |
+| CVE-2026-53488 (reserved label → `binary://` exec) | Pending (T2.1) | |
+| CVE-2024-40635 (UID wraparound) | Pending (T2.4) | |
+| CVE-2022-23648 (image volume arbitrary read) | Pending (T2.3) | |
+| CVE-2021-43816 (hostPath SELinux bypass) | Pending (T2.3) | |
+| CVE-2025-64329 (Attach goroutine leak) | Pending (T2.6) | |
+| CVE-2022-31030 (ExecSync memory) | Pending (T2.6) | |
+| CVE-2022-23471 (terminal resize leak) | Pending (T2.6) | |
+
+## 6. Track 3 — Checkpoint/restore (CRI-005)
+
+### 6.1 Checklist status
+
+| Item | Focus (plan §7 Track 3) | Status | Notes / observations |
+| :--- | :--- | :--- | :--- |
+| T3.1 | Enumerate archive-sourced values; classify trusted vs. re-derived | Not started | |
+| T3.2 | Annotation re-application to restored OCI spec (CVE-2026-53492) | Not started | |
+| T3.3 | Node-local image tag from archive reference (CVE-2026-50195) | Not started | |
+| T3.4 | Archive file extraction: symlinks/traversal/absolute paths (CVE-2026-53489) | Not started | |
+| T3.5 | Restore-time re-validation of CRIU output (re-trust) | Not started | |
+| T3.6 | Archive size/count limits on import (DoS) | Not started | |
+
+### 6.2 Regression-class dispositions
+
+| Pattern | Disposition | Evidence |
+| :--- | :--- | :--- |
+| CVE-2026-53492 (CDI annotation smuggling) | Pending (T3.2) | |
+| CVE-2026-50195 (image-tag poisoning) | Pending (T3.3) | |
+| CVE-2026-53489 (`container.log` symlink host read) | Pending (T3.4) | |
+
+## 7. Track 4 — Registry client, hosts config, destination policy & transfer (STORE-004/SSRF)
+
+### 7.1 Checklist status
+
+| Item | Focus (plan §7 Track 4) | Status | Notes / observations |
+| :--- | :--- | :--- | :--- |
+| T4.1 | TLS defaults; https→http downgrade paths; SSRF scope | Not started | |
+| T4.2 | Descriptor `urls` (foreign layers); `ignore_descriptor_urls` default | Not started | |
+| T4.3 | Credential/token lifecycle; error redaction coverage | Not started | |
+| T4.4 | Redirects, token endpoints, proxy interactions | Not started | |
+| T4.5 | Transfer service gRPC streaming input validation | Not started | |
+| T4.6 | hosts.toml parsing ambiguities; mirror fallback order | Not started | |
+
+### 7.2 Regression-class dispositions
+
+| Pattern | Disposition | Evidence |
+| :--- | :--- | :--- |
+| GHSA-5j5w-g665-5m35 (parser ambiguity; overlaps T1.5) | Pending (T4.1/T1.5) | |
+| Historical TLS/redirect downgrades | Pending (T4.1) | |
+
+## 8. Track 5 — Runtime v2, shims, sandbox controllers, NRI (RUN-*, TCB-001)
+
+### 8.1 Checklist status
+
+| Item | Focus (plan §7 Track 5) | Status | Notes / observations |
+| :--- | :--- | :--- | :--- |
+| T5.1 | Shim sockets: path-based, `0600`, no abstract sockets (CVE-2020-15257) | Not started | |
+| T5.2 | Shim binary/args derivation from config/runtimeClass (RUN-003) | Not started | |
+| T5.3 | OCI spec handoff; bidirectional ttrpc surface | Not started | |
+| T5.4 | NRI socket/injection surface; no untrusted party reaches it | Not started | |
+| T5.5 | Sandbox controller annotations: Class 1 vs. Class 2 provenance | Not started | |
+| T5.6 | Exit/cleanup: pid fds, orphaned shims, socket perms on crash | Not started | |
+| T5.7 | Security-profile application fidelity through the shim | Not started | |
+
+### 8.2 Regression-class dispositions
+
+| Pattern | Disposition | Evidence |
+| :--- | :--- | :--- |
+| CVE-2020-15257 (abstract socket reachability) | Pending (T5.1) | |
+| RUN-003 wrapper injection patterns | Pending (T5.2) | |
+
+## 9. Track 6 — Core daemon, gRPC services, events, metadata & content store (CORE-*, STORE-002/005)
+
+### 9.1 Checklist status
+
+| Item | Focus (plan §7 Track 6) | Status | Notes / observations |
+| :--- | :--- | :--- | :--- |
+| T6.1 | State dir/file permission creation (CVE-2024-25621) | Not started | |
+| T6.2 | Socket/endpoint permission enforcement; metrics/debug defaults off | Not started | |
+| T6.3 | Events: subscriber limits; serialization amplification | Not started | |
+| T6.4 | gRPC services (Class 1): unexpected-EoP-only review per root-equivalence | Not started | |
+| T6.5 | BoltDB oversized label/extension DoS; limit checks | Not started | |
+| T6.6 | Content store: write-time digest verify; fs-verity; read path; lease/GC residue | Not started | |
+| T6.7 | Namespace propagation; cross-namespace leakage | Not started | |
+
+### 9.2 Regression-class dispositions
+
+| Pattern | Disposition | Evidence |
+| :--- | :--- | :--- |
+| CVE-2024-25621 (world-traversable dirs) | Pending (T6.1) | |
+| CORE-002 DoS patterns (request handling) | Pending (T6.5/T6.4) | |
+
+## 10. Track 7 — Resource-exhaustion sweep (CORE-002, CRI-001)
+
+### 10.1 Checklist status
+
+| Item | Focus (plan §7 Track 7) | Status | Notes / observations |
+| :--- | :--- | :--- | :--- |
+| T7.1 | Streaming RPC goroutine/channel lifecycle on disconnect/resize/error | Not started | |
+| T7.2 | Unbounded buffers/slices from request fields or image content | Not started | |
+| T7.3 | Timeouts on blocking shim/CRIU calls; event backpressure | Not started | |
+| T7.4 | Log retrieval bounds; log file path handling | Not started | |
+| T7.5 | Metrics/debug endpoint resource consumption (document) | Not started | |
+
+### 10.2 Regression-class dispositions
+
+| Pattern | Disposition | Evidence |
+| :--- | :--- | :--- |
+| CVE-2022-23471 (resize leak) | Pending (T7.1) | |
+| CVE-2022-31030 (ExecSync memory) | Pending (T7.1) | |
+| CVE-2025-64329 (Attach leak) | Pending (T7.1) | |
+
+## 11. Track 8 — Dependencies & build pins (reduced scope per D3)
+
+### 11.1 Checklist status
+
+| Item | Focus (plan §7 Track 8) | Status | Notes / observations |
+| :--- | :--- | :--- | :--- |
+| T8.1 | `govulncheck` over module graph (reachable only) | Not started | Blocked on tool install (P0.6) |
+| T8.2 | Pinned tool/binary versions in Makefile/scripts | Not started | |
+| T8.3 | `vendor/` drift; no hand-edits | Not started | |
+
+## 12. Track 9 — Security docs consistency
+
+### 12.1 Checklist status
+
+| Item | Focus (plan §7 Track 9) | Status | Notes / observations |
+| :--- | :--- | :--- | :--- |
+| T9.1 | Threat-model code references vs. v2 tree reality | Not started | |
+| T9.2 | Operator-guidelines baseline claims vs. code (empirical check deferred to Phase V) | Not started | |
+| T9.3 | CVE/GHSA reference accuracy; severity table consistency | Not started | |
+
+## 13. Findings log (plan §10 format)
+
+No findings recorded yet.
+
+| ID | Track / component | Threat model | Class | Description | Evidence | PoC status | Disposition | Status |
+| :-- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+
+## 14. Phase V — deferred verification queue (plan decision D4)
+
+Empty. Populated with finding IDs the contributor elects to pursue for deep-dive verification
+(false-positive analysis, PoCs against a running daemon).
+
+| Finding ID | Candidate concern | Why queued | Priority (contributor) | Status |
+| :-- | :--- | :--- | :-- | :--- |
+
+## 15. Summary report (plan deliverable D3)
+
+*To be completed at the end of the pass (Phase 3):* coverage matrix against all threat-model §5
+threat IDs, regression-class disposition rollup, tooling results rollup, and the findings table
+with provisional classifications.
+
+---
+
+*Record created against plan rev 1.1. Update this file as work proceeds; keep statuses current so the
+record always shows what has and has not been done.*
