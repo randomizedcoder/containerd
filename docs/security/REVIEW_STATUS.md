@@ -32,7 +32,7 @@
 | Phase | Scope (plan §12) | Status | Notes |
 | :-- | :--- | :--- | :--- |
 | 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` full run pending; govulncheck/gosec not installed |
-| 1 | Tracks 1–4 (untrusted-input surfaces) | **In progress** (Tracks 1–2 **Done**; Tracks 3–4 Not started) | Track 1 findings: SR-1-001, SR-1-002 (hardening); Track 2: no vulnerability candidates — all CVE-2026/2024/2022 fixes verified present; 1 defense-in-depth note (restart-monitor loguri sink) |
+| 1 | Tracks 1–4 (untrusted-input surfaces) | **In progress** (Tracks 1–3 **Done**; Track 4 Not started) | Track 1 findings: SR-1-001, SR-1-002 (hardening); Tracks 2–3: no vulnerability candidates — Track 2 all fixes verified present; Track 3 restore surface removed from tree (3 CVE-2026-* sinks gone) |
 | 2 | Tracks 5–7 (daemon, runtime, storage) | Not started | |
 | 3 | Tracks 8–9 + summary report (D3) | Not started | |
 | V | Deferred verification of queued candidates | Not started | Populated as findings are queued |
@@ -131,20 +131,26 @@
 
 | Item | Focus (plan §7 Track 3) | Status | Notes / observations |
 | :--- | :--- | :--- | :--- |
-| T3.1 | Enumerate archive-sourced values; classify trusted vs. re-derived | Not started | |
-| T3.2 | Annotation re-application to restored OCI spec (CVE-2026-53492) | Not started | |
-| T3.3 | Node-local image tag from archive reference (CVE-2026-50195) | Not started | |
-| T3.4 | Archive file extraction: symlinks/traversal/absolute paths (CVE-2026-53489) | Not started | |
-| T3.5 | Restore-time re-validation of CRIU output (re-trust) | Not started | |
-| T3.6 | Archive size/count limits on import (DoS) | Not started | |
+| T3.1 | Enumerate archive-sourced values; classify trusted vs. re-derived | **Done** | **The CRI restore surface no longer exists in this tree**: restore-in-`CreateContainer` was deprecated in v2.3 and removed (`91be73ba6`, 2026-07-28); `CRImportCheckpoint` and its `/tmp/checkpoint*` mount/extract flow are gone. Remaining consumers: (a) checkpoint **creation** (`CheckpointContainer`) writes `config.dump` (`RootfsImageName`/`RootfsImageRef`, container_checkpoint_linux.go:182-183) — written for checkpointctl forensics, **no in-tree consumer**; (b) client-side restore opts (`client/container_restore_opts.go`, reachable only via `ctr` — root operator, TCB): reads index annotations (`RefName`, snapshotter label, runtime label), spec blob, rw layer; (c) sandbox-API `Restore` (`plugins/sandbox/controller.go:413`) — forwards to the shim (TCB) with no containerd-side archive parsing. |
+| T3.2 | Annotation re-application to restored OCI spec (CVE-2026-53492) | **Done** — sink removed | The CRI path that re-applied archive annotations (CDI devices et al.) into the restored spec was the removed `CreateContainer` restore. `WithRestoreSpec` still restores the spec blob verbatim (`container_restore_opts.go:119-136`) but its only in-tree caller is `ctr` (root). `customopts.WithCDI` on the live path is CRI-request-bounded (T2.7). |
+| T3.3 | Node-local image tag from archive reference (CVE-2026-50195) | **Done** — sink removed | `RootfsImageName` has **no consumer** in-tree (only written at creation). `WithRestoreImage` reads `AnnotationRefName` but only `client.GetImage`s an **existing** local image — never creates/updates tags from archive content; root-only caller. |
+| T3.4 | Archive file extraction: symlinks/traversal/absolute paths (CVE-2026-53489) | **Done** | Creation side hardened: `copyNoFollow` (lstat regular-file check + `O_NOFOLLOW`, container_checkpoint_linux.go:68-91) reads state-dir files defensively; `os.RemoveAll(cpPath)` before `Mkdir` unlinks pre-existing symlinks; CRIU work dir isolated to fresh `cpPath` (`withCheckpointOpts`); `writeCriuCheckpointData` rejects any `header.Name` containing `..` and `filepath.Join` neutralizes absolute names; tar symlink entries materialize as regular files (`os.Create`). The restore-side extraction path (which unpacked into the container state dir) was removed with the CRI restore (T3.1). |
+| T3.5 | Restore-time re-validation of CRIU output (re-trust) | **Done** | Where restore still exists, re-validation is present: `validateCheckpointRuntime` rejects `/`/`\` in runtime names (`client/container.go:51`), `validateCheckpointRuntimeOptions` whitelists `containerd.runc.v1.Options` and rejects `BinaryName` and any other type (`client/container.go:58-77`) — applied at `WithRestoreRuntime`. `resolveCriuPath` accepts only absolute dirs from operator-configured shim PATH (Class 0). CRIU data blob is shim-generated (TCB); no re-trust of untrusted checkpoint metadata remains in-tree. |
+| T3.6 | Archive size/count limits on import (DoS) | **Done** | Import-side extraction removed with CRIU-restore. Remaining sizes: checkpoint content blobs come from `task.Checkpoint` (shim, TCB) through the content store (ingest limits apply); checkpoint images pulled from registries traverse the standard pull/unpack path with its caps (Track 1). `EnableCRIU` gates checkpoint creation (`config.go:452`, nil = enabled) — only creation, not restore. |
 
 ### 6.2 Regression-class dispositions
 
 | Pattern | Disposition | Evidence |
 | :--- | :--- | :--- |
-| CVE-2026-53492 (CDI annotation smuggling) | Pending (T3.2) | |
-| CVE-2026-50195 (image-tag poisoning) | Pending (T3.3) | |
-| CVE-2026-53489 (`container.log` symlink host read) | Pending (T3.4) | |
+| CVE-2026-53492 (CDI annotation smuggling) | **Removed** (sink deleted) | CRI restore-in-CreateContainer removed by `91be73ba6`; no archive-annotation → spec path remains |
+| CVE-2026-50195 (image-tag poisoning) | **Removed** (sink deleted) | no `RootfsImageName` consumer in-tree; `WithRestoreImage` never creates tags; CRImportCheckpoint gone |
+| CVE-2026-53489 (`container.log` symlink host read) | **Removed + hardened** | restore-side extraction removed; creation side reads state-dir files via `copyNoFollow` (`O_NOFOLLOW` + regular-file check) |
+
+### 6.3 Track 3 tooling runs
+
+| Command | Result |
+| :--- | :--- |
+| `go test -race -count=1 ./internal/cri/server/` | ok (7.4s) — includes checkpoint package tests (§5.3) |
 
 ## 7. Track 4 — Registry client, hosts config, destination policy & transfer (STORE-004/SSRF)
 
