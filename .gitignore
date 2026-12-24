@@ -11,3 +11,6 @@ _site/
 releases/*.tar.gz
 releases/*.tar.gz.sha256sum
 _output/
+
+# nix build outputs (Phase V framework)
+/result

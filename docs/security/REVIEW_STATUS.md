@@ -302,7 +302,7 @@ No vulnerability candidates yet. Hardening items recorded below.
 | ID | Track / component | Threat model | Class | Description | Evidence | PoC status | Disposition | Status |
 | :-- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | SR-1-001 | T1.8 / `plugins/snapshots/erofs/erofs.go:277`, `core/unpack/unpacker.go:388` | STORE-002 (adjacent) | Hardening | Image layer-descriptor annotations in the `containerd.io/snapshot/*` namespace are inherited into snapshot labels; `containerd.io/snapshot/max-size` is consumed by the erofs snapshotter's block-mode `writableSize()` and forwarded as `X-containerd.mkfs.size`, so a crafted manifest annotation can choose an arbitrary writable-ext4-image size (disk exhaustion) or break its own unpack (tiny size). No boundary bypass beyond the documented STORE-002 class; erofs block mode is non-default, opt-in. | erofs.go:277-288, 660-682; `FilterInheritedLabels` (`core/snapshots/snapshotter.go:409`) | Unverified candidate | Suggest stripping `max-size` from image-derived annotations in `layerSnapshotLabels` (as already done for uid/gid mapping labels) or bounding the value against the configured default. Chosen: strip in `layerSnapshotLabels` (same as uid/gidmapping); CRI container-annotation path untouched | Fix proposed: [PR #2](https://github.com/randomizedcoder/containerd/pull/2) — branch `security/fix/sr-1-001-unpack-max-size-label` (fork `main` only) |
-| SR-1-002 | T1.7 / `core/unpack/unpacker.go` `topHalf` apply-error wrap; `pkg/archive/tar.go` error strings | — | Hardening | Extraction/unpack errors embed host-internal paths (snapshotter directory layout, snapshot keys) and are returned to the pull client (CRI `PullImage` → Pod events), disclosing node-local filesystem layout to a tenant referencing a crafted image. No credentials; layout-only disclosure. | `"failed to extract layer (%s %s) to %s as %q"`; `fs.RootPath`/`os.*` errors carry host paths | Unverified candidate | Consider path redaction in errors returned across the CRI boundary; note §2.4 best-effort stance. Chosen: best-effort regex redaction at the five error-creation sites in `core/unpack` (`redactError`, preserves `Unwrap` for errdefs; full error logged server-side) | Fix proposed: [PR #3](https://github.com/randomizedcoder/containerd/pull/3) — branch `security/fix/sr-1-002-unpack-error-redaction` (fork `main` only) |
+| SR-1-002 | T1.7 / `core/unpack/unpacker.go` `topHalf` apply-error wrap; `pkg/archive/tar.go` error strings | — | Hardening | Extraction/unpack errors embed host-internal paths (snapshotter directory layout, snapshot keys) and are returned to the pull client (CRI `PullImage` → Pod events), disclosing node-local filesystem layout to a tenant referencing a crafted image. No credentials; layout-only disclosure. | `"failed to extract layer (%s %s) to %s as %q"`; `fs.RootPath`/`os.*` errors carry host paths | PoC-against-daemon done (V-3, 14.4: disclosure confirmed on the review HEAD) | Consider path redaction in errors returned across the CRI boundary; note §2.4 best-effort stance. Chosen: best-effort regex redaction at the five error-creation sites in `core/unpack` (`redactError`, preserves `Unwrap` for errdefs; full error logged server-side) | Fix proposed: [PR #3](https://github.com/randomizedcoder/containerd/pull/3) — branch `security/fix/sr-1-002-unpack-error-redaction` (fork `main` only); fix-branch verification via the same VM flavor with `expectRedaction = true` |
 
 **Remediation workflow (started 2026-12-24):** each finding gets its own fix branch
 (`security/fix/<id>-<slug>`) cut from `origin/main`, with a PR targeting the fork's `main`
@@ -314,9 +314,11 @@ verification, which stays queued below.
 ## 14. Phase V — deferred verification queue (plan decision D4)
 
 Populated 2026-12-24 (contributor elected to proceed with Phase V). Environment: disposable
-privileged docker containers running a daemon built from the review HEAD (`d85114547`);
-host is not modified (no root on host; `make clean-test` never run). PoC harnesses with
-working exploit payloads stay local/untracked per plan section 9.3 and decision D4.
+NixOS microvms (microvm.nix via the fork-local flake on branch `security/phase-v-microvms`;
+see nix/README.md) running a daemon built from the tree under test (buildGoModule, in-tree
+vendor/, CGO off, go 1.27.4). The host is not modified (no root on host; `make clean-test`
+never run). PoC harnesses with weaponizable payloads stay local/untracked per plan section
+9.3 and decision D4; the committed fixtures are deterministic disclosure-of-behavior markers.
 
 ### 14.1 Queue
 
@@ -324,8 +326,8 @@ working exploit payloads stay local/untracked per plan section 9.3 and decision 
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | V-1 | gosec advisory run + triage | P0.7 / T8.1 | Tooling gap; advisory depth | — | **Done** (14.2) |
 | V-2 | SR-1-001 deep-dive: false-positive analysis + daemon PoC (erofs block-mode `max-size` annotation) | SR-1-001 | Open hardening finding; confirm reachability end-to-end | High | In progress |
-| V-3 | SR-1-002 deep-dive: daemon PoC (unpack error propagation to pull client) | SR-1-002 | Open hardening finding; confirm host-path disclosure end-to-end | High | In progress |
-| V-4 | T9.2 empirical baseline: socket/state-dir/debug/metrics perms on a running daemon | T9.2 | Code-verified only; confirm runtime behavior | Medium | In progress |
+| V-3 | SR-1-002 deep-dive: daemon PoC (unpack error propagation to pull client) | SR-1-002 | Open hardening finding; confirm host-path disclosure end-to-end | High | **Done** (14.4) — PoC-against-daemon done; disclosure confirmed |
+| V-4 | T9.2 empirical baseline: socket/state-dir/debug/metrics perms on a running daemon | T9.2 | Code-verified only; confirm runtime behavior | Medium | **Done** (14.3) — all checks pass |
 | V-5 | T7 streaming soak: concurrent exec/attach with goroutine dumps, diff for leaks | T7.1 | Static lifecycle audit only | Medium | Queued |
 | V-6 | T5 socket reachability: hostNetwork pod reaching daemon socket / shim sockets | T5.1 | Code-verified only | Medium | Queued |
 | V-7 | T6 metadata-bomb PoC: oversized labels rejected end-to-end | T6.5 | Code-verified only | Low | Queued |
@@ -355,6 +357,53 @@ gosec v2.30.0 (Nix), 697 raw findings. Triage by rule against track coverage:
 
 **Result: zero new findings.** One observation: the G122 os.Root advisory aligns with the
 industry move to root-scoped filesystem APIs; a candidate future hardening epic (not this pass).
+
+### 14.3 V-4: empirical permission baseline — PASS
+
+`nix run .#test-baseline-vm` (branch `security/phase-v-microvms`). Boots the review-tree
+daemon in a microvm with the default config and asserts the T9.2 baseline claims on the
+live filesystem. All 12 checks pass:
+
+| Check | Expected | Result |
+| :-- | :-- | :-- |
+| daemon root `/var/lib/containerd` | 0700 | PASS |
+| state dir `/run/containerd` | 0711 | PASS |
+| grpc socket | 0660, root:root | PASS |
+| debug socket | absent | PASS |
+| metrics listener | absent | PASS |
+| ctr roundtrip over the socket | ok | PASS |
+| content store dir | 0755 | PASS |
+| metadata bolt dir | 0711 | PASS |
+| `meta.db` | 0644 (documented observation, 9.3) | PASS |
+
+Every code-verified T9.2 claim holds empirically on a running daemon (go1.27.4 build of the
+review HEAD). Serial-log evidence in the disposable VM; not retained.
+
+### 14.4 V-3: SR-1-002 unpack-error propagation — CONFIRMED (PoC against a running daemon)
+
+`nix run .#test-unpack-error-vm`. Fixture (deterministic, no network): a docker-archive
+image whose single layer contains a name-collision pair — regular file `SR_1_002_POC`
+followed by regular file `SR_1_002_POC/child` — so `mkparent` (pkg/archive/tar.go) fails
+with ENOTDIR carrying the full host path. `ctr images import` (unpacks by default) fails
+with this client-visible error on the review HEAD:
+
+```
+ctr: failed to extract layer (application/vnd.docker.image.rootfs.diff.tar
+sha256:6cc1acc...) to overlayfs as "extract-... sha256:...": mount callback failed on
+/var/lib/containerd/tmpmounts/containerd-mount2149231010: mkparent
+/var/lib/containerd/tmpmounts/containerd-mount2149231010/SR_1_002_POC: not a directory
+```
+
+The host-internal layout (`/var/lib/containerd/tmpmounts/...`) is disclosed to the pull
+client, end to end. SR-1-002's PoC status moves from "Unverified candidate" to
+"PoC-against-daemon done" (class unchanged: Hardening; layout-only disclosure is below the
+vulnerability-candidate bar per TRIAGE_GUIDE section 1). Fix-branch verification runs the
+same flavor with `expectRedaction = true` (queued with PR #3 review).
+
+Observation from fixture construction (new, empirical): an entry named `../../../../X` is
+NOT rejected by the unpacker — `fs.RootPath` (vendored continuity) lexically collapses
+dot-dot components against `/`, placing the entry inside the extraction root. Confirms
+Track 1's sanitization-not-rejection stance; no traversal escape exists. No finding.
 
 ## 15. Summary report (plan deliverable D3)
 

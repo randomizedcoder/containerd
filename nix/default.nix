@@ -1,0 +1,68 @@
+#
+# nix/default.nix — containerd security review (fork-local)
+#
+# Per-system aggregator, wired by flake.nix. Exposes:
+#   packages.containerd         daemon + ctr + shim from this tree
+#   packages.<vm-name>          microvm declaredRunner scripts (not usually needed directly)
+#   apps.test-<flavor>-vm       host-side runners: boot, assert, poweroff, exit 0/1
+#   devShells.review            tooling for iterating on the framework
+#
+# Flavor set (Phase V queue, REVIEW_STATUS.md section 14):
+#   baseline      V-4  T9.2 empirical permission baseline
+#   unpack-error  V-3  SR-1-002 unpack error propagation (host-path disclosure)
+#
+{
+  pkgs,
+  lib,
+  microvm,
+  nixpkgs,
+  src,
+  rev,
+}:
+let
+  binaries = import ./binaries.nix {
+    inherit
+      pkgs
+      lib
+      src
+      rev
+      ;
+  };
+
+  microvms = import ./microvms {
+    inherit
+      pkgs
+      lib
+      microvm
+      nixpkgs
+      ;
+    containerdPackage = binaries.containerd;
+    runcPackage = pkgs.runc;
+  };
+in
+{
+  packages = binaries // {
+    # The per-flavor microvm runner scripts, for direct inspection:
+    #   nix build .#vm-baseline && ./result/bin/microvm-run
+    vm-baseline = microvms.vms.baseline;
+    vm-unpack-error = microvms.vms.unpack-error;
+  };
+
+  apps = {
+    test-baseline-vm = microvms.apps.test-baseline-vm;
+    test-unpack-error-vm = microvms.apps.test-unpack-error-vm;
+  };
+
+  devShells.review = pkgs.mkShell {
+    packages = with pkgs; [
+      nixfmt-rfc-style
+      nixd
+    ];
+    shellHook = ''
+      echo "containerd security review — Phase V framework"
+      echo "  nix build .#containerd                    build daemon from this tree"
+      echo "  nix run  .#test-baseline-vm               V-4 permission baseline"
+      echo "  nix run  .#test-unpack-error-vm           V-3 SR-1-002 PoC"
+    '';
+  };
+}
