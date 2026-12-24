@@ -31,11 +31,11 @@
 
 | Phase | Scope (plan §12) | Status | Notes |
 | :-- | :--- | :--- | :--- |
-| 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` clean (P0.5); gosec not installed (advisory); govulncheck run for T8.1 |
+| 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` clean (P0.5); gosec run + triaged (P0.7); govulncheck run for T8.1 |
 | 1 | Tracks 1–4 (untrusted-input surfaces) | **Done** | Track 1 findings: SR-1-001, SR-1-002 (hardening); Tracks 2–4: no vulnerability candidates — Track 2 all fixes verified present; Track 3 restore surface removed from tree (3 CVE-2026-* sinks gone); Track 4 SSRF screening default-enforced (callscreen/netpolicy). Fixes for SR-1-001/SR-1-002 proposed in fork PRs #2/#3 |
 | 2 | Tracks 5–7 (daemon, runtime, storage) | **Done** | No vulnerability candidates across all three tracks: CVE-2020-15257 pattern absent daemon-side; RUN-003 operator-config-only; CVE-2024-25621 fix+migrations present; metadata-bomb bounded 4096 B/label at all four stores; content store digest-verified at commit with fs-verity at publish; streaming lifecycle audited with all three regression fixes verified and no new instances; ContainerLogs absent from this CRI API version. §8–§10. |
 | 3 | Tracks 8–9 + summary report (D3) | **Done** | Track 8: zero module-dependency vulns; 6 reachable stdlib findings (go1.27.4 → fixed in 1.27.5) recorded as toolchain-upgrade items; vendor tree drift-free. Track 9: docs consistency clean — no stale paths, no baseline-claim mismatches, no advisory errors. Summary report written (§15). |
-| V | Deferred verification of queued candidates | Not started | Populated as findings are queued |
+| V | Deferred verification of queued candidates | **In progress** | Queue populated (section 14); execution started 2026-12-24 in a disposable privileged docker environment |
 
 ## 3. Phase 0 — setup & tooling runs (plan §8)
 
@@ -47,14 +47,14 @@
 | P0.4 | golangci-lint present (`make check` prerequisite) | `command -v golangci-lint` | Done | available |
 | P0.5 | `make check` full baseline run | `make check` | **Done** | Pass: `check-protos` no drift, `golangci-lint run` (GOGC=75) reports 0 issues (2026-12-24, review HEAD) |
 | P0.6 | govulncheck (T8.1 prerequisite) | `command -v govulncheck` | **Done** | Installed user-level (`/tmp/bin/govulncheck`, v1.11.0, not on PATH) and run for T8.1: 6 reachable stdlib findings, zero module-dependency findings (section 11.1) |
-| P0.7 | gosec (advisory) | `command -v gosec` | **Blocked** | Not installed — advisory only; install when needed |
+| P0.7 | gosec (advisory) | `command -v gosec` | **Done** | v2.30.0 (via Nix). 697 raw findings; triaged to zero new findings: G402 x3 = documented localhost/hosts.toml carve-outs (T4.1); G305 x3 = checkpoint-export (trusted input, `..` guard), blob ingest (no fs extraction), CLI install (operator archive); G204 x23 = operator-config execs incl. `erofsutils` mkfs chain (SR-1-001 endpoint); G302/G306 = intentional 0660/0640 perms (T6.1/T9.2); G404/G122 = test rand + os.Root modernization advisory; G104/G115/G304/G301 = volume noise on covered surfaces. Full triage in section 14.2 |
 | P0.8 | `go test -race` suites (T7 methods) | `go test -race ./internal/cri/server/... ./core/unpack/... ./pkg/archive/...` | **Done** | All pass. Run per track: T1 (`pkg/archive`, `core/unpack`, `core/diff`), T2/T7.1 (`internal/cri/server`, `internal/cri/io`, `internal/cri/opts`), T4 (`internal/netpolicy`, `core/remotes/docker`, `core/transfer`) |
 | P0.9 | Fuzz targets smoke run (`contrib/fuzz`) | `go test -fuzz` per target | **Done** | T1: FuzzApply, FuzzImportIndex (20 s each, 0 crashes). T4: FuzzParseHostsFile (30 s), FuzzFetcher (15 s), FuzzConvertManifest (25 s), 0 crashes |
 | P0.10 | Governing security docs read (plan §3) | THREAT_MODEL / TRIAGE_GUIDE / OPERATOR_GUIDELINES | Done | Read in full at plan-drafting time; re-read per track when work starts |
 
 **Blocker log (per AGENTS.md: report blockers rather than weaken checks):**
 - govulncheck blocker resolved (P0.6): installed user-level to `/tmp/bin` and run for T8.1. gosec (P0.7) remains not installed — advisory only; install when needed.
-- Resolved: `make check` baseline run passed clean (P0.5). Only remaining tooling gap: gosec (P0.7, advisory).
+- Resolved: `make check` baseline passed clean (P0.5); gosec installed via Nix and triaged (P0.7). No tooling gaps remain.
 
 ## 4. Track 1 — Image pull & unpack (STORE-001/003/006)
 
@@ -313,11 +313,48 @@ verification, which stays queued below.
 
 ## 14. Phase V — deferred verification queue (plan decision D4)
 
-Empty. Populated with finding IDs the contributor elects to pursue for deep-dive verification
-(false-positive analysis, PoCs against a running daemon).
+Populated 2026-12-24 (contributor elected to proceed with Phase V). Environment: disposable
+privileged docker containers running a daemon built from the review HEAD (`d85114547`);
+host is not modified (no root on host; `make clean-test` never run). PoC harnesses with
+working exploit payloads stay local/untracked per plan section 9.3 and decision D4.
 
-| Finding ID | Candidate concern | Why queued | Priority (contributor) | Status |
-| :-- | :--- | :--- | :-- | :--- |
+### 14.1 Queue
+
+| ID | Item | Source | Why queued | Priority | Status |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| V-1 | gosec advisory run + triage | P0.7 / T8.1 | Tooling gap; advisory depth | — | **Done** (14.2) |
+| V-2 | SR-1-001 deep-dive: false-positive analysis + daemon PoC (erofs block-mode `max-size` annotation) | SR-1-001 | Open hardening finding; confirm reachability end-to-end | High | In progress |
+| V-3 | SR-1-002 deep-dive: daemon PoC (unpack error propagation to pull client) | SR-1-002 | Open hardening finding; confirm host-path disclosure end-to-end | High | In progress |
+| V-4 | T9.2 empirical baseline: socket/state-dir/debug/metrics perms on a running daemon | T9.2 | Code-verified only; confirm runtime behavior | Medium | In progress |
+| V-5 | T7 streaming soak: concurrent exec/attach with goroutine dumps, diff for leaks | T7.1 | Static lifecycle audit only | Medium | Queued |
+| V-6 | T5 socket reachability: hostNetwork pod reaching daemon socket / shim sockets | T5.1 | Code-verified only | Medium | Queued |
+| V-7 | T6 metadata-bomb PoC: oversized labels rejected end-to-end | T6.5 | Code-verified only | Low | Queued |
+| V-8 | T1 crafted-image pull suite: symlink/parent-dir/deep-path cases end-to-end | T1 | Static audit only | Medium | Queued |
+| V-9 | T4 mock-registry harness: redirects, foreign URLs, netpolicy enforcement at runtime | T4 | Static audit only | Low | Queued |
+| V-10 | T2 spec-diff harness: crafted image config to generated OCI spec | T2 | Static audit only | Low | Queued |
+
+### 14.2 V-1: gosec triage (advisory)
+
+gosec v2.30.0 (Nix), 697 raw findings. Triage by rule against track coverage:
+
+| Rule (count) | Triage |
+| :-- | :-- |
+| G104 (357) unhandled errors | Volume noise; errcheck-class. Reviewed tracks cover the error paths that matter; no boundary-relevant gaps |
+| G115 (109) int conversion | Volume noise; security-relevant conversions audited in T2 (UID bounds, CVE-2024-40635) |
+| G304 (94) file inclusion via variable | 25 in untrusted-input packages, all mapped: content store reads are digest-keyed (T6.6); pkg/archive wrappers are the T1-verified openat2/O_NOFOLLOW path; CRI paths are daemon-internal or kubelet-provided (T2); hosts.toml is operator config (Class 0); checkpoint-export below |
+| G301 (50) dir perms > 0750 | Intentional modes (T6.1 audit) |
+| G204 (23) subprocess with variable | Operator-config execs (T5.2 runtime paths); `internal/erofsutils` mkfs chain is the SR-1-001 endpoint (confirms the chain); integration/failpoint are test code |
+| G302 (20) file perms > 0600 | Intentional 0660/0755/0711 modes verified in T6.1/T9.2 (the CVE-2020-15257 mitigation itself is a G302) |
+| G306 (13) WriteFile perms > 0600 | 0644 files inside 0700 roots (T6.1/T9.2 stance); tests/tools |
+| G703/G702 (14) defer err | Noise |
+| G404 (5) weak rand | All in test/integration content generators |
+| G103 (4) unsafe | fsverity/reaper syscall wrappers; known |
+| G402 (3) InsecureSkipVerify | CRI: `IsLocalhost(host) && u.Scheme == "http"` only (documented carve-out, screener-wrapped, T4.1); hosts.toml `skip_verify` (operator, Class 0); ctr CLI |
+| G305 (3) traversal on extract | checkpoint-export `writeCriuCheckpointData`: trusted shim input, `..` reject + `filepath.Join` sandbox + regular-files-only `os.Create`; `ImportIndex` ingests blobs into the content store (no fs extraction); `client.Install` (operator archive, T1-verified apply) |
+| G122 (2) filepath.Walk race | Advisory: os.Root modernization direction; daemon-internal dirs |
+
+**Result: zero new findings.** One observation: the G122 os.Root advisory aligns with the
+industry move to root-scoped filesystem APIs; a candidate future hardening epic (not this pass).
 
 ## 15. Summary report (plan deliverable D3)
 
@@ -382,6 +419,7 @@ and #3. One toolchain-upgrade recommendation (Go 1.27.5) recorded from govulnche
 | :--- | :--- | :--- |
 | govulncheck v1.11.0 (reachable, symbol-level) | 0 module-dependency findings; 6 stdlib findings (go1.27.4, all fixed in go1.27.5) — toolchain-upgrade item | T8.1 |
 | make check (check-protos + golangci-lint, GOGC=75) | Pass — 0 issues | P0.5 |
+| gosec v2.30.0 (advisory, Nix) | 697 raw findings; triaged to 0 new findings (all mapped to covered surfaces or documented carve-outs) | P0.7, section 14.2 |
 | go mod verify | All modules verified | T8.3 |
 | go mod vendor (regeneration) | Zero diff — no drift, no hand-edits | T8.3 |
 | go test -race (pkg/archive, core/unpack, core/diff, internal/cri server+io+opts, internal/netpolicy, core/remotes/docker, core/transfer) | All pass | T1, T2, T4, T7.1 |
