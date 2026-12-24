@@ -33,7 +33,7 @@
 | :-- | :--- | :--- | :--- |
 | 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` full run pending; govulncheck/gosec not installed |
 | 1 | Tracks 1–4 (untrusted-input surfaces) | **Done** | Track 1 findings: SR-1-001, SR-1-002 (hardening); Tracks 2–4: no vulnerability candidates — Track 2 all fixes verified present; Track 3 restore surface removed from tree (3 CVE-2026-* sinks gone); Track 4 SSRF screening default-enforced (callscreen/netpolicy). Fixes for SR-1-001/SR-1-002 proposed in fork PRs #2/#3 |
-| 2 | Tracks 5–7 (daemon, runtime, storage) | **In progress** | Tracks 5–6 complete — no vulnerability candidates (CVE-2020-15257 absent; RUN-003 operator-only; CVE-2024-25621 fix+migration present; metadata-bomb bounded 4096 B/label; §8–§9). Track 7 pending. |
+| 2 | Tracks 5–7 (daemon, runtime, storage) | **Done** | No vulnerability candidates across all three tracks: CVE-2020-15257 pattern absent daemon-side; RUN-003 operator-config-only; CVE-2024-25621 fix+migrations present; metadata-bomb bounded 4096 B/label at all four stores; content store digest-verified at commit with fs-verity at publish; streaming lifecycle audited with all three regression fixes verified and no new instances; ContainerLogs absent from this CRI API version. §8–§10. |
 | 3 | Tracks 8–9 + summary report (D3) | Not started | |
 | V | Deferred verification of queued candidates | Not started | Populated as findings are queued |
 
@@ -245,19 +245,24 @@
 
 | Item | Focus (plan §7 Track 7) | Status | Notes / observations |
 | :--- | :--- | :--- | :--- |
-| T7.1 | Streaming RPC goroutine/channel lifecycle on disconnect/resize/error | Not started | |
-| T7.2 | Unbounded buffers/slices from request fields or image content | Not started | |
-| T7.3 | Timeouts on blocking shim/CRIU calls; event backpressure | Not started | |
-| T7.4 | Log retrieval bounds; log file path handling | Not started | |
-| T7.5 | Metrics/debug endpoint resource consumption (document) | Not started | |
+| T7.1 | Streaming RPC goroutine/channel lifecycle on disconnect/resize/error | **Done** | **Exec** (`execInternal`, container_execsync.go:112-269): deferred ctx cancel (Start-error Wait hang guard), deferred `process.Delete(WithProcessKill)` via DeferContext, `handleResizing` (CVE-2022-23471 fix, T2), `execIO.Attach` (CVE-2025-64329 paired fix, T2), request-timeout SIGKILL + exitCh wait, `drainExecSyncIO` with configurable drain timeout. **Attach** (`attachContainer`, container_attach.go:48-84): handleResizing + `IO.Attach` (same verified fixes); blocks on IO. **PortForward** (sandbox_portforward_linux.go:32-130): two copy goroutines with buffered `errCh` (cap 2), deferred `stream.Close()`/`conn.Close()` unblock copies, first-error return + 1 s grace drain, ctx-aware; port validated (0 < p ≤ MaxUint16). **Events/stats**: no raw goroutines in stats streaming — `SendInBatches` on the request ctx (client disconnect cancels). **Streaming stack**: vendored `k8s.io/cri-streaming` `ServeExec/Attach/PortForward` use `createStreams` with idle + stream-creation timeouts, `defer ctx.conn.Close()`, `req.Context()` propagation. **In-tree stream manager** (`plugins/streaming/manager.go`): lease-scoped, registered as GC-collectible resource — abandoned streams closed by GC when leases expire; unique names per ns. `go test -race` clean on `internal/cri/server` (6.8 s) and `internal/cri/io` (1.0 s). |
+| T7.2 | Unbounded buffers/slices from request fields or image content | **Done** | Bounds enumerated: gRPC request bodies 16 MiB (`DefaultMaxRecvMsgSize`); ExecSync output via `cappedWriter` 16 MiB (T2); registry manifests capped at `MaxManifestSize` ~4 MiB (resolver.go:55-66, enforced in referrers/fetcher, Track 4); labels 4096 B (T6.5) incl. CRI `BuildLabels` size validation (T2.1); snapshot labels hit `validateSnapshot` on the image-annotation path (T6.5); stats streamed in bounded batches (`DefaultStreamBatchSize`); fetcher/transfer IO windowed 32 KiB (Track 4). No unbounded request-field or image-content allocation found. |
+| T7.3 | Timeouts on blocking shim/CRIU calls; event backpressure | **Done** | Timeout inventory: shim `loadTimeout` 5 s / `cleanupTimeout` 5 s / `shutdownTimeout` 3 s (core/runtime/v2/shim.go:75-77, applied via `timeout.WithContext`); task state 2 s (plugins/services/tasks/local.go:99); dead-shim cleanup re-exec bounded by `cleanupTimeout`; exec bounded by the CRI request timeout (`opts.timeout` → SIGKILL path) + `drain_exec_sync_io_timeout` (operator config); streaming idle/stream-creation timeouts (cri-streaming `createStreams`). Events: publishers never block on slow subscribers (T6.3) — backpressure deferred to subscriber queues (documented CORE-004). |
+| T7.4 | Log retrieval bounds; log file path handling | **Done** (N/A — API absent) | `ContainerLogs` does not exist in this CRI API version (`k8s.io/cri-api/v1` — zero occurrences): kubelet reads container log files directly from the node. Daemon-side surface is log-file *creation* only, verified in T6.1: `0640` mode, `O_NOFOLLOW` on open, parent dirs under the 0700 CRI data root (helpers_linux.go:60-63). Log-reopen API (`container_log_reopen.go`) goes through the shim. |
+| T7.5 | Metrics/debug endpoint resource consumption (document) | **Done** | Both off by default (T6.2): debug `ErrSkipPlugin` when address unset (plugins/server/debug/plugin.go:51-53); metrics same (metrics/plugin.go:44-46). When enabled: pprof/heap profiles consume daemon CPU/memory and expose goroutine dumps; unix-socket mode is 0660 (root-only), TCP mode is plaintext HTTP on the operator-chosen address — operator opt-in, documented for the summary report (Track 9 candidate note in 9.3). |
 
 ### 10.2 Regression-class dispositions
 
 | Pattern | Disposition | Evidence |
 | :--- | :--- | :--- |
-| CVE-2022-23471 (resize leak) | Pending (T7.1) | |
-| CVE-2022-31030 (ExecSync memory) | Pending (T7.1) | |
-| CVE-2025-64329 (Attach leak) | Pending (T7.1) | |
+| CVE-2022-23471 (resize leak) | **Fixed in-tree** (verified T2; no other instances) | `handleResizing` selects on `ctx.Done()` (container_attach.go:71, container_execsync.go:202); T7.1 sweep found no other resize loops without ctx-awareness. |
+| CVE-2022-31030 (ExecSync memory) | **Fixed in-tree** (verified T2; bounds confirmed) | `cappedWriter` 16 MiB + `drainExecSyncIO` with timeout; T7.2 re-confirmed the bound chain (msg-size 16 MiB, manifest ~4 MiB, windows 32 KiB). |
+| CVE-2025-64329 (Attach leak) | **Fixed in-tree** (verified T2; no other instances) | Paired `Add`/`Remove` in `ContainerIO.Attach`; T7.1 sweep of exec/attach/portforward/stats/streaming found no unpaired resource acquisition on error or disconnect paths. |
+
+### 10.3 Observations (no findings)
+
+- `drain_exec_sync_io_timeout` defaults to unset (no timer): `drainExecSyncIO` then waits on ctx/attachDone only — bounded by the request timeout for ExecSync, but the streaming-Exec path has no request-level timeout; the drain only triggers after process exit, so no leak results (goroutine lifetime equals the exec process lifetime by design, documented in code comments).
+- No vulnerability candidates from Track 7; Phase V items (concurrent-streaming soak with goroutine-dump diffing in VM) remain deferred per plan decision D4.
 
 ## 11. Track 8 — Dependencies & build pins (reduced scope per D3)
 
