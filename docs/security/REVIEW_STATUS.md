@@ -31,10 +31,10 @@
 
 | Phase | Scope (plan §12) | Status | Notes |
 | :-- | :--- | :--- | :--- |
-| 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` full run pending; govulncheck/gosec not installed |
+| 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` full run pending (P0.5); gosec not installed (advisory); govulncheck blocker resolved for T8.1 |
 | 1 | Tracks 1–4 (untrusted-input surfaces) | **Done** | Track 1 findings: SR-1-001, SR-1-002 (hardening); Tracks 2–4: no vulnerability candidates — Track 2 all fixes verified present; Track 3 restore surface removed from tree (3 CVE-2026-* sinks gone); Track 4 SSRF screening default-enforced (callscreen/netpolicy). Fixes for SR-1-001/SR-1-002 proposed in fork PRs #2/#3 |
 | 2 | Tracks 5–7 (daemon, runtime, storage) | **Done** | No vulnerability candidates across all three tracks: CVE-2020-15257 pattern absent daemon-side; RUN-003 operator-config-only; CVE-2024-25621 fix+migrations present; metadata-bomb bounded 4096 B/label at all four stores; content store digest-verified at commit with fs-verity at publish; streaming lifecycle audited with all three regression fixes verified and no new instances; ContainerLogs absent from this CRI API version. §8–§10. |
-| 3 | Tracks 8–9 + summary report (D3) | Not started | |
+| 3 | Tracks 8–9 + summary report (D3) | **Done** | Track 8: zero module-dependency vulns; 6 reachable stdlib findings (go1.27.4 → fixed in 1.27.5) recorded as toolchain-upgrade items; vendor tree drift-free. Track 9: docs consistency clean — no stale paths, no baseline-claim mismatches, no advisory errors. Summary report written (§15). |
 | V | Deferred verification of queued candidates | Not started | Populated as findings are queued |
 
 ## 3. Phase 0 — setup & tooling runs (plan §8)
@@ -46,14 +46,14 @@
 | P0.3 | `runc` present (Phase V / integration prerequisite) | `command -v runc` | Done | available (`/etc/profiles/per-user/das/bin/runc`) |
 | P0.4 | golangci-lint present (`make check` prerequisite) | `command -v golangci-lint` | Done | available |
 | P0.5 | `make check` full baseline run | `make check` | **Blocked** | Not yet run (long-running; schedule a dedicated run) |
-| P0.6 | govulncheck (T8.1 prerequisite) | `command -v govulncheck` | **Blocked** | Not installed — blocker: needs `go install golang.org/x/vuln/cmd/govulncheck@latest` or equivalent before Track 8 |
+| P0.6 | govulncheck (T8.1 prerequisite) | `command -v govulncheck` | **Done** | Installed user-level (`/tmp/bin/govulncheck`, v1.11.0, not on PATH) and run for T8.1: 6 reachable stdlib findings, zero module-dependency findings (section 11.1) |
 | P0.7 | gosec (advisory) | `command -v gosec` | **Blocked** | Not installed — advisory only; install when needed |
-| P0.8 | `go test -race` suites (T7 methods) | `go test -race ./internal/cri/server/... ./core/unpack/... ./pkg/archive/...` | Not started | |
-| P0.9 | Fuzz targets smoke run (`contrib/fuzz`) | `go test -fuzz` per target | Not started | |
+| P0.8 | `go test -race` suites (T7 methods) | `go test -race ./internal/cri/server/... ./core/unpack/... ./pkg/archive/...` | **Done** | All pass. Run per track: T1 (`pkg/archive`, `core/unpack`, `core/diff`), T2/T7.1 (`internal/cri/server`, `internal/cri/io`, `internal/cri/opts`), T4 (`internal/netpolicy`, `core/remotes/docker`, `core/transfer`) |
+| P0.9 | Fuzz targets smoke run (`contrib/fuzz`) | `go test -fuzz` per target | **Done** | T1: FuzzApply, FuzzImportIndex (20 s each, 0 crashes). T4: FuzzParseHostsFile (30 s), FuzzFetcher (15 s), FuzzConvertManifest (25 s), 0 crashes |
 | P0.10 | Governing security docs read (plan §3) | THREAT_MODEL / TRIAGE_GUIDE / OPERATOR_GUIDELINES | Done | Read in full at plan-drafting time; re-read per track when work starts |
 
 **Blocker log (per AGENTS.md: report blockers rather than weaken checks):**
-- govulncheck + gosec not installed (P0.6/P0.7). Options: install into user GOPATH (`go install ...@latest`) — permitted, user-level tooling only.
+- govulncheck blocker resolved (P0.6): installed user-level to `/tmp/bin` and run for T8.1. gosec (P0.7) remains not installed — advisory only; install when needed.
 - `make check` full run pending (P0.5) — needs a scheduled, long-running invocation.
 
 ## 4. Track 1 — Image pull & unpack (STORE-001/003/006)
@@ -270,9 +270,15 @@
 
 | Item | Focus (plan §7 Track 8) | Status | Notes / observations |
 | :--- | :--- | :--- | :--- |
-| T8.1 | `govulncheck` over module graph (reachable only) | Not started | Blocked on tool install (P0.6) |
-| T8.2 | Pinned tool/binary versions in Makefile/scripts | Not started | |
-| T8.3 | `vendor/` drift; no hand-edits | Not started | |
+| T8.1 | `govulncheck` over module graph (reachable only) | **Done** | govulncheck v1.11.0, DB 2026-12 (latest), Go 1.27.4: **6 reachable symbol-level findings, all from the Go standard library; zero module-dependency findings**. IDs: GO-2026-7052 (http2/ReverseProxy trailer CPU), GO-2026-7051, GO-2026-7049, GO-2026-7039 (multipart), GO-2026-7038 (json decode errors), GO-2026-7037 (media-type parsing allocations) — all `go1.27.4` → fixed `go1.27.5` (mirrored in golang.org/x/net v0.63.0 → v0.64.0, not reachable through vendored x/net itself). Reachable traces are registry-facing daemon surfaces: pull client (core/remotes/docker/resolver.go http2), registry auth JSON (auth/fetch.go:219), image converter, debug server, shim runc update. Disposition per TRIAGE_GUIDE §5: toolchain-upgrade item, not a containerd code defect — go.mod requires only `go 1.27.0`, so rebuilding with go ≥ 1.27.5 needs no code change; a malicious-registry-triggered CPU/memory-exhaustion angle exists but is excluded from this pass (network-peer, toolchain-owned; see 11.3). |
+| T8.2 | Pinned tool/binary versions in Makefile/scripts | **Done** | Inventory (all `script/setup/`, test-host provisioning only, not shipped): runc v1.6.1 (runc-version), critools v1.38.0, crun 1.29.1, imgcrypt v2.0.0-rc.1, runhcs v0.15.0 + WINCNI commit aa10a0b3 (Windows — OOS per D1), CRIU from openSUSE repo channel (test-only, unpinned — noted), CNI plugins built from the **module-pinned version** (`install-cni` defaults to `go list -m containernetworking/plugins`). Runtime default: pause image `registry.k8s.io/pause:3.10.2` (config.go:75, operator-overridable `sandbox_image`), pulled over HTTPS through the same resolver/netpolicy stack audited in Track 4. No findings. |
+| T8.3 | `vendor/` drift; no hand-edits | **Done** | Three-way verified clean: `git status vendor/` empty; `git diff origin/main -- vendor/` empty; `go mod vendor` regeneration produces a **zero-byte diff** (no drift). `go mod verify`: all modules verified against go.sum. No hand-edited vendored files. |
+
+### 11.2 Observations (no findings)
+
+- The 6 stdlib findings are the only reachable results; all fixable by a Go toolchain rebuild (go >= 1.27.5). The x/net mirror exists (v0.63.0 -> v0.64.0) but no vulnerable symbol is reachable through the vendored module itself; bumping it is optional defense-in-depth for the fork.
+- The registry-facing reachable traces (pull client http2, auth JSON, media-type parsing) mean a malicious/compromised registry could induce excess CPU/memory allocation during pulls against a daemon built with go1.27.4. Threat-model-wise this sits with the network-peer registry trust boundary; mitigation is the toolchain rebuild, so it is recorded here rather than as a vulnerability candidate. No containerd code change warranted.
+- `install-criu` pulls from an openSUSE repo channel without a version pin (test-host-only provisioning); hygiene note for fork test hosts, no production impact.
 
 ## 12. Track 9 — Security docs consistency
 
@@ -280,9 +286,14 @@
 
 | Item | Focus (plan §7 Track 9) | Status | Notes / observations |
 | :--- | :--- | :--- | :--- |
-| T9.1 | Threat-model code references vs. v2 tree reality | Not started | |
-| T9.2 | Operator-guidelines baseline claims vs. code (empirical check deferred to Phase V) | Not started | |
-| T9.3 | CVE/GHSA reference accuracy; severity table consistency | Not started | |
+| T9.1 | Threat-model code references vs. v2 tree reality | **Done** (nothing to reconcile) | THREAT_MODEL.md and OPERATOR_GUIDELINES.md contain **zero code-path references**: no `.go` paths, no `core/`/`plugins/`/`internal/` directory references, no stale v1 tree paths. Both docs are component-structural (shim, snapshotter, CRI plugin, NRI, endpoints), and every component named maps to the v2 tree layout. No post-refactor path drift exists to reconcile. |
+| T9.2 | Operator-guidelines baseline claims vs. code (empirical check deferred to Phase V) | **Done** | Every baseline claim verified against code (cross-referencing Tracks 4-8): socket `0660` + UID/GID chown (T6.2, pkg/sys/socket_unix.go:46-77); daemon root `0700` (T6.1 server.go:71-94); state root `0711` with userns traversal dependency (T6.1; userns bundles 0710 + remapped gid per T5.3); CRI plugin dir `0700` (T6.1 plugins/cri/runtime/plugin.go:82-88); debug endpoint off by default, `0660` for unix socket, no permissions for TCP (T6.2 plugins/server/debug/plugin.go:51-53); metrics off by default, **TCP-only listener** (`net.Listen("tcp", ...)`, plugins/server/metrics/plugin.go:67) matching the doc's warning; destination policy default-enforce with log-only mode when disabled (T4: `enforce_local_pull_destination_policy` nil -> enforce); `ignore_descriptor_urls` defaults `false` in both `[plugins.'io.containerd.transfer.v1.local']` (plugins/transfer/plugin.go:272) and the CRI images plugin with `use_local_image_pull` (internal/cri/config/config.go:328,352); the `containerd_transfer_descriptor_url_requests_total` counter and the `following url in descriptor` log line (core/remotes/docker/fetcher.go:363) exist as documented; `sandbox_image` default `registry.k8s.io/pause:3.10.2` (T8.2); linked docs destination-policy.md and image-verification.md exist. **No discrepancies found.** |
+| T9.3 | CVE/GHSA reference accuracy; severity table consistency | **Done** | Full inventory: 19 CVE + 14 GHSA references in THREAT_MODEL.md, all format-valid CVE<->GHSA pairs. Descriptions match public advisory summaries, and the containerd-owned classes were independently re-verified as fixed/absent in code during this review: CVE-2020-15257 (T5.1), CVE-2021-43816 (T2.4), CVE-2022-23471 (T7.1), CVE-2022-23648 (T2.3), CVE-2022-31030 (T7.1), CVE-2024-25621 (T6.1), CVE-2024-40635 (T2.2), CVE-2025-64329 (T7.1), CVE-2026-53488 (T2.1), CVE-2026-50195/53489/53492 (T3). Remaining references are runc/ecosystem advisories (CVE-2024-21626, CVE-2025-31133/52565/52881) or description-only (CVE-2021-32760, CVE-2023-25153, CVE-2025-47290) — descriptions consistent with the advisories. Severity attributions spot-checked (CVE-2020-15257 "Rated Moderate by containerd" matches the advisory); no inconsistencies found. |
+
+### 12.2 Observations (no findings)
+
+- Docs consistency pass is clean: no stale code paths, no baseline-claim mismatches, no advisory-reference errors. The only empirical gap is runtime behavior, deferred to Phase V per plan decision D4.
+- The two hardening findings of this review (SR-1-001, SR-1-002) are not covered by THREAT_MODEL.md's advisory list — expected, since both were classified as hardening, not vulnerability candidates.
 
 ## 13. Findings log (plan §10 format)
 
@@ -310,9 +321,90 @@ Empty. Populated with finding IDs the contributor elects to pursue for deep-dive
 
 ## 15. Summary report (plan deliverable D3)
 
-*To be completed at the end of the pass (Phase 3):* coverage matrix against all threat-model §5
-threat IDs, regression-class disposition rollup, tooling results rollup, and the findings table
-with provisional classifications.
+**Scope completed:** Phases 1-3 (code review tracks 1-9) against `origin/main` @ `d85114547`,
+with fix branches cut from `origin/main` and fork PRs opened for the two hardening findings.
+Phase V verification (VM/soak/PoC) remains deferred per plan decision D4. Windows was out of
+scope (D1).
+
+**Bottom line:** No vulnerability candidates. All 52 checklist items across the 9 tracks are
+Done. Eleven regression classes (10 in-tree fixes plus one class removed by deletion) verified
+present and effective. Two hardening findings (SR-1-001, SR-1-002) recorded with fork PRs #2
+and #3. One toolchain-upgrade recommendation (Go 1.27.5) recorded from govulncheck.
+
+### 15.1 Threat-model coverage matrix (all 25 threat IDs)
+
+| Threat ID | Verdict from review | Coverage (status doc) |
+| :--- | :--- | :--- |
+| CORE-001 (socket access, Non-Vuln) | Confirmed Non-Vuln; 0660/chown endpoints verified | T6.2, T6.4 |
+| CORE-002 (request DoS, High) | No new vectors: bounds enumerated (16 MiB msgs, 4096 B labels, ~4 MiB manifests), streaming lifecycles audited, all 3 regression fixes present | T6.4, T6.5, T7 |
+| CORE-003 (BoltDB tampering, Non-Vuln) | Confirmed Non-Vuln; db 0644 inside 0700 root, label validation | T6.1, T6.5 |
+| CORE-004 (events DoS, Non-Vuln) | Confirmed Non-Vuln; CRI container events time-bounded, publishers never block | T6.3 |
+| CORE-005 (config tampering, Non-Vuln) | Confirmed Non-Vuln; operator file-ownership baseline documented | T9.2 |
+| CORE-006 (world-traversable dirs, High) | CVE-2024-25621 fix + migration chmods verified at all roots | T6.1 |
+| RUN-001 (runc escape, Critical, TCB) | External dependency; pins current (runc 1.6.1 test-host), advisory refs accurate | T8.2, T9.3 |
+| RUN-002 (runc replacement, Non-Vuln) | Confirmed Non-Vuln; operator-owned dirs baseline | T5.2, T9.2 |
+| RUN-003 (custom runtime wrapper, Critical) | Runtime names reject `/`; absolute paths operator-config-only (TCB) | T5.2 |
+| RUN-004 (host resource exhaustion, High) | Daemon-side sweep clean: streaming/exec/attach bounded, shim lifecycle timeouts | T7.1-T7.3 |
+| RUN-005 (shim socket cross-ns, Moderate) | Path-based 0600 sockets, hashed addresses; CVE-2020-15257 pattern absent | T5.1 |
+| RUN-006 (unaudited execs, Repudiation) | Shim events + NRI SO_PEERCRED logging verified | T5.4, T5.6 |
+| RUN-007 (env secrets leak, High) | By-design image config; spec handoff never rewrites security fields | T5.3 |
+| STORE-001 (unpack path traversal, Critical) | Unpack pipeline hardening verified; CVE-2025-47290 regression class absent | T1, T9.3 |
+| STORE-002 (disk exhaustion, Moderate) | One new hardening finding (SR-1-001, max-size label); bounded labels elsewhere | T1, T6.5 |
+| STORE-003 (image parser exploit, High) | Manifest/descriptor paths bounded; fuzz smokes pass | T1, T4 |
+| STORE-004 (registry MITM, High) | HTTPS-only screening (netpolicy/Callscreen), TLS verify, credential redaction | T4 |
+| STORE-005 (at-rest blob tampering, Non-Vuln) | Confirmed Non-Vuln; commit-time digest verification + fs-verity at publish | T6.6 |
+| STORE-006 (native EROFS kernel, High) | EROFS surfaces audited full-depth (D2); exposure operator-scope | T1 |
+| CRI-001 (CRI request DoS, High) | 7 regression classes verified fixed; streaming bounded | T2, T7 |
+| CRI-002 (volume/setuid bypass, High) | CVE-2022-23648 and CVE-2021-43816 fixes verified | T2.3, T2.4 |
+| CRI-003 (UID bypass, Moderate) | CVE-2024-40635 fix verified ([0, MaxInt32]) | T2.2 |
+| CRI-004 (image config as control input, Critical) | CVE-2026-53488 fix verified; SR-1-001 is the one new hardening instance in this class | T2.1, T1 |
+| CRI-005 (checkpoint re-trust, Critical) | CRI restore surface removed from tree; all three CVE-2026-* sinks deleted | T3 |
+| TCB-001 (external plugins, Critical) | NRI socket root-only; vendor tree drift-free; govulncheck module graph clean | T5.4, T8 |
+
+### 15.2 Regression-class disposition rollup
+
+| Regression class | Disposition | Where |
+| :--- | :--- | :--- |
+| CVE-2020-15257 (abstract shim socket) | Fixed in-tree (path-based sockets) | T5.1 |
+| CVE-2021-43816 (SELinux relabel bypass) | Fixed in-tree (SelinuxRelabel: true on image volumes) | T2.4 |
+| CVE-2022-23471 (resize goroutine leak) | Fixed in-tree (ctx-aware handleResizing) | T2.6, T7.1 |
+| CVE-2022-23648 (volume path traversal) | Fixed in-tree (fs.RootPath) | T2.3 |
+| CVE-2022-31030 (ExecSync memory) | Fixed in-tree (cappedWriter 16 MiB) | T2.5, T7.1 |
+| CVE-2024-25621 (world-traversable dirs) | Fixed in-tree + migration chmods | T6.1 |
+| CVE-2024-40635 (UID overflow) | Fixed in-tree ([0, MaxInt32]) | T2.2 |
+| CVE-2025-64329 (Attach leak) | Fixed in-tree (paired Add/Remove) | T2.5, T7.1 |
+| CVE-2026-53488 (LABEL to reserved label) | Fixed in-tree (BuildLabels reserved-prefix strip); loguri sink residual noted | T2.1, T2.7 |
+| CVE-2026-50195 / 53489 / 53492 (checkpoint re-trust) | Removed (CRI restore surface + sinks deleted) | T3 |
+
+### 15.3 Tooling results rollup
+
+| Tool | Result | Where |
+| :--- | :--- | :--- |
+| govulncheck v1.11.0 (reachable, symbol-level) | 0 module-dependency findings; 6 stdlib findings (go1.27.4, all fixed in go1.27.5) — toolchain-upgrade item | T8.1 |
+| go mod verify | All modules verified | T8.3 |
+| go mod vendor (regeneration) | Zero diff — no drift, no hand-edits | T8.3 |
+| go test -race (pkg/archive, core/unpack, core/diff, internal/cri server+io+opts, internal/netpolicy, core/remotes/docker, core/transfer) | All pass | T1, T2, T4, T7.1 |
+| go vet (touched packages) | Clean | fix branches |
+| Fuzz smokes (FuzzApply, FuzzImportIndex, FuzzParseHostsFile, FuzzFetcher, FuzzConvertManifest) | Pass | T1, T4 |
+
+### 15.4 Findings table (provisional classification per TRIAGE_GUIDE.md)
+
+| ID | Title | Class | Status | Remediation |
+| :--- | :--- | :--- | :--- | :--- |
+| SR-1-001 | Image layer annotations under `containerd.io/snapshot/` can set the erofs writable-layer size cap (`max-size` label -> `X-containerd.mkfs.size`), enabling daemon-self disk exhaustion on erofs block-mode unpacks | Hardening (STORE-002 class) | Open / Unverified | Fork PR #2 (strip label in `layerSnapshotLabels`) |
+| SR-1-002 | Unpack error strings embed host-internal paths (snapshotter dirs) and propagate to pull clients (CRI `PullImage` -> Pod events) | Hardening (info disclosure, layout-only) | Open / Unverified | Fork PR #3 (redaction in `core/unpack`) |
+
+### 15.5 Recommendations
+
+1. Rebuild/release from a Go toolchain >= 1.27.5 (all 6 reachable govulncheck findings close with it);
+   optionally bump `golang.org/x/net` to v0.64.0 as defense-in-depth.
+2. Merge fork PRs #2 and #3 after human review (contributor's decision; merging does not
+   substitute for Phase V verification).
+3. Run the Phase V deferred-verification queue (plan section 14 in this file) — notably the
+   streaming soak with goroutine-dump diffing, permission audit in a VM, and the SR-1-001/SR-1-002
+   deep-dives.
+4. Consider upstreaming SR-1-002 (error redaction) and the SR-1-001 approach after Phase V
+   verification, via the human contributor.
 
 ---
 
