@@ -25,7 +25,8 @@ Pattern follows `~/Downloads/xtcp2`: thin `flake.nix`, all logic under `nix/`.
 | Flavor | Queue item | What it proves |
 | --- | --- | --- |
 | `baseline` | V-4 | T9.2 permission baseline empirically: root dir `0700`, state dir `0711`, socket `0660` `root:root`, content `0755`, bolt dir `0711`, `meta.db` `0644`, no debug socket, no metrics listener |
-| `unpack-error` | V-3 | SR-1-002: importing a crafted path-escape image discloses the host-internal snapshot path in the client-visible error (`expectRedaction = false` on the review HEAD; flip to `true` to verify the fix branch) |
+| `unpack-error` | V-3 | SR-1-002: importing a crafted name-collision image discloses the host-internal snapshot path in the client-visible error (`expectRedaction = false` on the review HEAD; flip to `true` to verify the fix branch) |
+| `erofs-max-size` | V-2 | SR-1-001: an image layer annotation `containerd.io/snapshot/max-size` becomes a committed-snapshot label, and any label-bearing active snapshot forwards it as `X-containerd.mkfs.size`, which the daemon-side mkfs transform materializes as `rwlayer.img` of that size (`expectStripped = false` on the review HEAD; flip to `true` to verify the fix branch) |
 
 ## Usage
 
@@ -33,10 +34,31 @@ Pattern follows `~/Downloads/xtcp2`: thin `flake.nix`, all logic under `nix/`.
 $ nix build .#containerd                        # daemon from this tree
 $ nix run  .#test-baseline-vm                   # boots, asserts, powers off
 $ nix run  .#test-unpack-error-vm               # SR-1-002 PoC (confirm mode)
+$ nix run  .#test-erofs-max-size-vm             # SR-1-001 PoC (confirm mode)
 ```
 
 Runners print a summary; the full serial log lands in the evidence
 directory under `~/.cache/containerd-review/<flavor>/<timestamp>/serial.log`.
+
+## Fix-branch verification
+
+The `-fixed` app variants run the same flavors with the inverted assertion
+(`expectRedaction` / `expectStripped`), building the daemon from whatever
+tree the flake lives in. To verify a fix branch (the branch has no `nix/`
+tree of its own — overlay it from this branch):
+
+```console
+$ git worktree add /tmp/fix-sr1001 security/fix/sr-1-001-unpack-max-size-label
+$ cd /tmp/fix-sr1001
+$ cp -r <this-checkout>/nix <this-checkout>/flake.nix <this-checkout>/flake.lock .
+$ git add -N nix flake.nix flake.lock   # flakes only see tracked files
+$ nix run .#test-erofs-max-size-vm-fixed -- <evidence-dir>
+```
+
+Both fix branches are verified this way: the SR-1-001 branch strips the
+label while keeping the sanctioned path working, and the SR-1-002 branch
+redacts host layout while keeping the offending entry name
+(`[redacted]/SR_1_002_POC`).
 
 Requirements: `/dev/kvm` (or override `accel` to `tcg` in `mkVmCheck.nix`),
 ~2 GB RAM per guest. Nothing on the host is modified; guests power themselves

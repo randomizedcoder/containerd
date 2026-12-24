@@ -18,6 +18,9 @@
   nixpkgs,
   src,
   rev,
+  # Fix-branch verification flips (threaded to the microvm flavors).
+  expectRedaction ? false,
+  expectStripped ? false,
 }:
 let
   binaries = import ./binaries.nix {
@@ -38,6 +41,10 @@ let
       ;
     containerdPackage = binaries.containerd;
     runcPackage = pkgs.runc;
+    # Fix-branch verification flips (see nix/microvms/default.nix):
+    # expectRedaction  = SR-1-002 fix branch
+    # expectStripped   = SR-1-001 fix branch
+    inherit expectRedaction expectStripped;
   };
 in
 {
@@ -46,11 +53,13 @@ in
     #   nix build .#vm-baseline && ./result/bin/microvm-run
     vm-baseline = microvms.vms.baseline;
     vm-unpack-error = microvms.vms.unpack-error;
+    vm-erofs-max-size = microvms.vms.erofs-max-size;
   };
 
   apps = {
     test-baseline-vm = microvms.apps.test-baseline-vm;
     test-unpack-error-vm = microvms.apps.test-unpack-error-vm;
+    test-erofs-max-size-vm = microvms.apps.test-erofs-max-size-vm;
   };
 
   devShells.review = pkgs.mkShell {

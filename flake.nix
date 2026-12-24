@@ -70,13 +70,36 @@
           src = ./.;
           rev = self.shortRev or "dirty";
         };
+
+        # Fix-branch verification variants: same flavors, inverted
+        # assertions (expectRedaction / expectStripped). Run these from a
+        # checkout of the corresponding fix branch:
+        #   git worktree add <dir> security/fix/sr-1-001-unpack-max-size-label
+        #   git -C <dir> checkout security/phase-v-microvms -- flake.nix nix flake.lock
+        #   nix run <dir>#test-erofs-max-size-vm-fixed -- <evidence-dir>
+        aggregatorFixed = import ./nix {
+          inherit
+            pkgs
+            lib
+            microvm
+            nixpkgs
+            ;
+          src = ./.;
+          rev = self.shortRev or "dirty";
+          expectRedaction = true;
+          expectStripped = true;
+        };
       in
       {
         inherit (aggregator)
           packages
           devShells
-          apps
           ;
+
+        apps = aggregator.apps // {
+          test-unpack-error-vm-fixed = aggregatorFixed.apps.test-unpack-error-vm;
+          test-erofs-max-size-vm-fixed = aggregatorFixed.apps.test-erofs-max-size-vm;
+        };
       }
     );
 }
