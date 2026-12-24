@@ -32,7 +32,7 @@
 | Phase | Scope (plan §12) | Status | Notes |
 | :-- | :--- | :--- | :--- |
 | 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` full run pending; govulncheck/gosec not installed |
-| 1 | Tracks 1–4 (untrusted-input surfaces) | **In progress** (Tracks 1–3 **Done**; Track 4 Not started) | Track 1 findings: SR-1-001, SR-1-002 (hardening); Tracks 2–3: no vulnerability candidates — Track 2 all fixes verified present; Track 3 restore surface removed from tree (3 CVE-2026-* sinks gone) |
+| 1 | Tracks 1–4 (untrusted-input surfaces) | **Done** | Track 1 findings: SR-1-001, SR-1-002 (hardening); Tracks 2–4: no vulnerability candidates — Track 2 all fixes verified present; Track 3 restore surface removed from tree (3 CVE-2026-* sinks gone); Track 4 SSRF screening default-enforced (callscreen/netpolicy) |
 | 2 | Tracks 5–7 (daemon, runtime, storage) | Not started | |
 | 3 | Tracks 8–9 + summary report (D3) | Not started | |
 | V | Deferred verification of queued candidates | Not started | Populated as findings are queued |
@@ -158,19 +158,29 @@
 
 | Item | Focus (plan §7 Track 4) | Status | Notes / observations |
 | :--- | :--- | :--- | :--- |
-| T4.1 | TLS defaults; https→http downgrade paths; SSRF scope | Not started | |
-| T4.2 | Descriptor `urls` (foreign layers); `ignore_descriptor_urls` default | Not started | |
-| T4.3 | Credential/token lifecycle; error redaction coverage | Not started | |
-| T4.4 | Redirects, token endpoints, proxy interactions | Not started | |
-| T4.5 | Transfer service gRPC streaming input validation | Not started | |
-| T4.6 | hosts.toml parsing ambiguities; mirror fallback order | Not started | |
+| T4.1 | TLS defaults; https→http downgrade paths; SSRF scope | **Done** | HTTPS is the default everywhere (docker.io → `registry-1.docker.io` https; non-localhost refs https; localhost refs get documented http-fallback + `skip_verify` only for localhost ports ≠ 80). `skip_verify` requires operator hosts.toml (Class 0). `NewHTTPFallback` (https→http on TLS error) applies only when the operator configured `http` scheme + explicit TLS + non-80 port. `TRIAGE_GUIDE.md` §2.3 SSRF scope: SSRF screening now exists tree-wide via `internal/netpolicy` + `github.com/containerd/callscreen` (see T4.2/T4.4). |
+| T4.2 | Descriptor `urls` (foreign layers); `ignore_descriptor_urls` default | **Done** | `IgnoreDescriptorURLs` default **false** (CRI config, zero value) — foreign URLs are used, but non-same-origin URLs route through `netpolicy.DescriptorURLClient` (`fetcher.go:318-365`): a process-wide callscreen client permitting **only public IP addresses over HTTPS** (baseline, no target extension), enforcement default **ON** (`EnforceLocalPullDestinationPolicy *bool` nil → enforce). Same-origin matching excludes mirrors when the screened client is set; RegistryHost.Authorizer and host headers omitted for those requests; schemes restricted to http(s). Wired in CRI local pull (`image_pull.go:290`) and transfer (`core/transfer/registry/registry.go:222`). |
+| T4.3 | Credential/token lifecycle; error redaction coverage | **Done** | `stripSensitiveHeadersForExternalURLs` removes Authorization/Proxy-Authorization/Cookie/Cookie2 on external descriptor URLs; `request.sanitizedURL()` (`resolver.go:958-963`) redacts query/auth/fragment via `callscreen.RedactURL` on every logged/errored URL; `netpolicy.SanitizeDeniedURLError` redacts denial errors; tokens cached per scope, basic-auth secrets never logged. Credentials come from kubelet (Class 1) and go only to the host being contacted. |
+| T4.4 | Redirects, token endpoints, proxy interactions | **Done** | callscreen checks **every request through the wrapped transport, including each redirect**, and each dialed address immediately before connect (DNS-rebinding defense at dial time) — per vendored `callscreen/README.md`. Token-realm fetches use the same screened per-host client (`WithAuthClient` in `hosts.go`), so registry-advertised realms are screened under the host's policy. Descriptor-URL requests enforce a 10-redirect limit on a per-request copy. Target-class extension (private registry permits its address class) is documented operator-chosen trust. |
+| T4.5 | Transfer service gRPC streaming input validation | **Done** | Streaming ingress is windowed (`maxRead` 32 KiB, `windowSize` 2×) with backpressure; `ReceiveStream` accepts only `transferapi.Data` (unknown types logged and ignored, `stream.go:143-205`); archive imports delegate to `pkg/archive` `ImportIndex` (Track 1-verified, fuzz-covered). Transfer service is a root-trust gRPC surface (threat-model boundary 1) with the netpolicy mode threaded via ctx (`plugins/services/transfer/service.go:140`). |
+| T4.6 | hosts.toml parsing ambiguities; mirror fallback order | **Done** | hosts.toml is operator config (Class 0), fail-closed: parse errors and unknown capabilities rejected (`parseHostConfig`); non-http server strings default to https; capabilities ordered per file with explicit mirror semantics. Transports cached per (scheme, host, TLS, dial-timeout) key and wrapped with the screener; `ScreenedTransport.Attach` verifies client-update hooks cannot drop the screened transport (bypass defense). |
 
 ### 7.2 Regression-class dispositions
 
 | Pattern | Disposition | Evidence |
 | :--- | :--- | :--- |
-| GHSA-5j5w-g665-5m35 (parser ambiguity; overlaps T1.5) | Pending (T4.1/T1.5) | |
-| Historical TLS/redirect downgrades | Pending (T4.1) | |
+| GHSA-5j5w-g665-5m35 (parser ambiguity; overlaps T1.5) | **Fixed** (T1.5) | `validateMediaType` at all schema translation boundaries (see §4.2) |
+| Historical TLS/redirect downgrades | **Fixed + screened** | https-only defaults; operator-scoped fallbacks; callscreen re-checks every redirect and dial |
+| SSRF via image-supplied URLs | **Fixed (default-enforced)** | `DescriptorURLClient` public-IP/https-only, enforcement on by default in CRI pull and transfer |
+
+### 7.3 Track 4 tooling runs
+
+| Command | Result |
+| :--- | :--- |
+| `go test -race -count=1 ./internal/netpolicy/... ./core/remotes/docker/... ./core/transfer/...` | ok (8 packages) |
+| `go test -fuzz ^FuzzParseHostsFile$ -fuzztime=30s ./core/remotes/docker/config/` | PASS (30s, 0 crashes) |
+| `go test -fuzz ^FuzzFetcher$ -fuzztime=15s ./core/remotes/docker/` | PASS (15s, 0 crashes) |
+| `go test -fuzz ^FuzzConvertManifest$ -fuzztime=25s ./core/remotes/docker/` | PASS (25s, 0 crashes) |
 
 ## 8. Track 5 — Runtime v2, shims, sandbox controllers, NRI (RUN-*, TCB-001)
 
