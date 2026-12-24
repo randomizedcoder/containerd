@@ -32,7 +32,7 @@
 | Phase | Scope (plan §12) | Status | Notes |
 | :-- | :--- | :--- | :--- |
 | 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` full run pending; govulncheck/gosec not installed |
-| 1 | Tracks 1–4 (untrusted-input surfaces) | Not started | |
+| 1 | Tracks 1–4 (untrusted-input surfaces) | **In progress** (Track 1 **Done**; Tracks 2–4 Not started) | Track 1 findings: SR-1-001, SR-1-002 (hardening); no vulnerability candidates |
 | 2 | Tracks 5–7 (daemon, runtime, storage) | Not started | |
 | 3 | Tracks 8–9 + summary report (D3) | Not started | |
 | V | Deferred verification of queued candidates | Not started | Populated as findings are queued |
@@ -62,23 +62,34 @@
 
 | Item | Focus (plan §7 Track 1) | Status | Notes / observations |
 | :--- | :--- | :--- | :--- |
-| T1.1 | Tar path traversal / symlink TOCTOU (CVE-2025-47290 pattern) | Not started | |
-| T1.2 | chmod/xattr/ownership escape (CVE-2021-32760 pattern) | Not started | |
-| T1.3 | Whiteouts, hardlinks, device nodes, fifos across backends | Not started | |
-| T1.4 | Decompression bombs; unbounded `io.Copy` (CVE-2023-25153 pattern) | Not started | |
-| T1.5 | Manifest/index parser ambiguity (GHSA-5j5w-g665-5m35 pattern) | Not started | |
-| T1.6 | Native EROFS layer → kernel parser (STORE-006) | Not started | |
-| T1.7 | Unpack error surfacing → info disclosure | Not started | |
-| T1.8 | Backend-specific input handling: devmapper/btrfs/blockfile (D2 full depth) | Not started | |
+| T1.1 | Tar path traversal / symlink TOCTOU (CVE-2025-47290 pattern) | **Done** | `pkg/archive/tar.go` `applyNaive` resolves parent paths through `fs.RootPath` (vendored `continuity/fs`), a userspace component walk (`walkLink`) that `Lstat`s each component, resolves links in-root only, and caps at 255 links. The 2.1.0 regression (perf change to `applyNaive`) was reverted in `ac00b8e61`; regression test `SymlinkOverridePath` (`pkg/archive/tar_test.go`, added in `dd2ce49d0`) present. Full `TestBreakouts` suite (38 cases) passes. Existing non-dir entries at the target path are `RemoveAll`'d before creation. Residual TOCTOU windows between `RootPath` resolution and the subsequent open require a concurrent attacker on the host filesystem = root-equivalent (§2.4 exclusion 3). No issue. |
+| T1.2 | chmod/xattr/ownership escape (CVE-2021-32760 pattern) | **Done** | `lchmod` (`tar_mostunix.go`) Lstats and skips symlinks; ownership via `os.Lchown`; xattrs via `unix.Lsetxattr` (non-following). Overlay whiteout devices are `mknod(S_IFCHR, 0)` only (no perms). Bonus hardening: device major/minor range-validated before `mknod` (`tar_unix.go` `handleTarTypeBlockCharFifo`); `trusted.*` xattrs from archives rejected. No issue. |
+| T1.3 | Whiteouts, hardlinks, device nodes, fifos across backends | **Done** | `validateWhiteout` (tar.go:809) rejects `..`-style whiteout names and runs **before** both converters (default `RemoveAll`-based and `OverlayConvertWhiteout`). Overlay fast path (`core/diff/apply/apply_linux.go`) converts `.wh.` to 0/0 char devices and opaque markers to `trusted.overlay.opaque` xattr on the in-root dir. Hardlinks resolved through `hardlinkRootPath` → `fs.RootPath` + in-root prefix check. Unpacker's parallel-mode `bindToOverlay` workaround annotated with issue ref. No issue. |
+| T1.4 | Decompression bombs; unbounded `io.Copy` (CVE-2023-25153 pattern) | **Done** | Import path (`core/images/archive/importer.go`): all ingestion is streamed via `content.WriteBlob` (declared-size enforced, digest computed on write); JSON documents capped at 20 MiB (`jsonLimit`) — the CVE-2023-25153 fix posture is present. Import never writes to host paths (blobs only). Pull path: blobs verified against `desc.Size`/`desc.Digest` at content-store commit; decompression is streaming (32 KiB pooled buffer); manifest fetch capped at `MaxManifestSize` (4 MiB, resolver.go:66). Residual: decompression bombs → disk/CPU exhaustion = STORE-002 (documented, quota guidance). No new issue. |
+| T1.5 | Manifest/index parser ambiguity (GHSA-5j5w-g665-5m35 pattern) | **Done** | `validateMediaType` present in `core/images/image.go:394` (rejects manifest-vs-index type confusion) and invoked at 4 sites (168, 206, 345, 363). Schema1 rejected outright in v2 resolver (`resolver.go`: "no longer supported since containerd 2.0"). Registry responses' `Content-Type` stripped of parameters before descriptor typing. No issue. |
+| T1.6 | Native EROFS layer → kernel parser (STORE-006) | **Done** | Confirmed as documented: `plugins/diff/erofs/differ.go` `fastcopy` mode copies a native EROFS blob verbatim to `layer.erofs` with no userspace validation; the snapshotter mounts it via loop device (type `erofs`) and the kernel parses attacker-controlled bytes. Optional dm-verity (`applyDmverityPolicy`) adds at-rest verification where configured. Matches STORE-006: accepted-by-design residual, kernel EROFS driver is a TCB dependency. No action. |
+| T1.7 | Unpack error surfacing → info disclosure | **Done** | Extraction errors embed host-internal paths (snapshot keys, snapshotter dir paths via `fs.RootPath` failures, apply error wrapping in `unpacker.go` `topHalf`). These propagate to the pull client (CRI `PullImage` error → Pod events), disclosing node-local layout to a tenant referencing a crafted image. No credentials; layout-only disclosure. → **SR-1-002** (hardening). |
+| T1.8 | Backend-specific input handling: devmapper/btrfs/blockfile (D2 full depth) | **Done** | All three are metadata-driven (keys/parent chains), no direct image-content dereference. **Label-inheritance pattern confirmed** (core finding for this track): image *layer descriptor annotations* with prefix `containerd.io/snapshot/` are inherited into snapshot labels (`FilterInheritedLabels`, applied in `unpacker.go` `layerSnapshotLabels`). Consumers enumerated: (a) devmapper fstype label — inheritable but always overwritten by the snapshotter's own `WithLabels` before use (`WithLabels` merges, later-wins; `mkfs` uses config only) — path closed; (b) `containerd.io/snapshot/max-size` — consumed by erofs block-mode `writableSize` → `X-containerd.mkfs.size` for the writable ext4 image; image annotation can set an arbitrary size (disk-exhaustion / self-DoS) → **SR-1-001** (hardening; non-default erofs-block-mode config; STORE-002 class); (c) uidmapping/gidmapping labels — explicitly deleted from image annotations by the unpacker (good defense, `unpacker.go:393`); (d) `overlay.upperdir` — write-only label (set at Stat/Update, never read back); (e) erofs deliberately uses `io.containerd.erofs.v1/` prefix for its own labels with an explicit comment about image-annotation spoofing (`blobsource.go:33`) — exemplary pattern. btrfs uses subvolume operations only; blockfile sizes derive from parent-chain metadata. |
 
 ### 4.2 Regression-class dispositions
 
 | Pattern | Disposition | Evidence |
 | :--- | :--- | :--- |
-| CVE-2025-47290 (symlink TOCTOU, 2.1.0 regression) | Pending (T1.1) | |
-| CVE-2021-32760 (chmod outside target) | Pending (T1.2) | |
-| CVE-2023-25153 (import memory exhaustion) | Pending (T1.4) | |
-| GHSA-5j5w-g665-5m35 (ambiguous manifest parsing) | Pending (T1.5) | |
+| CVE-2025-47290 (symlink TOCTOU, 2.1.0 regression) | **Fixed + regression-tested** | Fix revert `ac00b8e61`; test `SymlinkOverridePath` present; `TestBreakouts` (38 cases) passes; `fs.RootPath` walk verified in vendor |
+| CVE-2021-32760 (chmod outside target) | **Fixed** | `lchmod` Lstat-guard; `Lsetxattr`/`Lchown`; verified in `tar_mostunix.go`/`tar_unix.go` |
+| CVE-2023-25153 (import memory exhaustion) | **Fixed** | Streamed `WriteBlob` + 20 MiB JSON cap in `core/images/archive/importer.go` |
+| GHSA-5j5w-g665-5m35 (ambiguous manifest parsing) | **Fixed** | `validateMediaType` + schema1 rejection + `MaxManifestSize` |
+
+### 4.3 Track 1 tooling runs
+
+| Command | Result |
+| :--- | :--- |
+| `go test -race -count=1 ./pkg/archive/` | ok (6.3s) |
+| `go test -race -count=1 ./core/unpack/` | ok (3.2s) |
+| `go test -race -count=1 ./core/diff/...` | ok |
+| `go test -run TestBreakouts ./pkg/archive/ -v` | 38/38 PASS (incl. `SymlinkOverridePath`) |
+| `go test -fuzz FuzzApply -fuzztime 20s ./contrib/fuzz/` | 41,813 execs, 0 crashes |
+| `go test -fuzz FuzzImportIndex -fuzztime 20s ./contrib/fuzz/` | 116,224 execs, 0 crashes |
 
 ## 5. Track 2 — CRI plugin: Class 2 inputs & spec translation (CRI-001..004)
 
@@ -231,10 +242,12 @@
 
 ## 13. Findings log (plan §10 format)
 
-No findings recorded yet.
+No vulnerability candidates yet. Hardening items recorded below.
 
 | ID | Track / component | Threat model | Class | Description | Evidence | PoC status | Disposition | Status |
 | :-- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| SR-1-001 | T1.8 / `plugins/snapshots/erofs/erofs.go:277`, `core/unpack/unpacker.go:388` | STORE-002 (adjacent) | Hardening | Image layer-descriptor annotations in the `containerd.io/snapshot/*` namespace are inherited into snapshot labels; `containerd.io/snapshot/max-size` is consumed by the erofs snapshotter's block-mode `writableSize()` and forwarded as `X-containerd.mkfs.size`, so a crafted manifest annotation can choose an arbitrary writable-ext4-image size (disk exhaustion) or break its own unpack (tiny size). No boundary bypass beyond the documented STORE-002 class; erofs block mode is non-default, opt-in. | erofs.go:277-288, 660-682; `FilterInheritedLabels` (`core/snapshots/snapshotter.go:409`) | Unverified candidate | Suggest stripping `max-size` from image-derived annotations in `layerSnapshotLabels` (as already done for uid/gid mapping labels) or bounding the value against the configured default | Open |
+| SR-1-002 | T1.7 / `core/unpack/unpacker.go` `topHalf` apply-error wrap; `pkg/archive/tar.go` error strings | — | Hardening | Extraction/unpack errors embed host-internal paths (snapshotter directory layout, snapshot keys) and are returned to the pull client (CRI `PullImage` → Pod events), disclosing node-local filesystem layout to a tenant referencing a crafted image. No credentials; layout-only disclosure. | `"failed to extract layer (%s %s) to %s as %q"`; `fs.RootPath`/`os.*` errors carry host paths | Unverified candidate | Consider path redaction in errors returned across the CRI boundary; note §2.4 best-effort stance | Open |
 
 ## 14. Phase V — deferred verification queue (plan decision D4)
 
