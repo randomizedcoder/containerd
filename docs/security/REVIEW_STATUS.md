@@ -330,7 +330,7 @@ never run). PoC harnesses with weaponizable payloads stay local/untracked per pl
 | V-4 | T9.2 empirical baseline: socket/state-dir/debug/metrics perms on a running daemon | T9.2 | Code-verified only; confirm runtime behavior | Medium | **Done** (14.3) — all checks pass |
 | V-5 | T7 streaming soak: concurrent exec/attach with goroutine dumps, diff for leaks | T7.1 | Static lifecycle audit only | Medium | Queued |
 | V-6 | T5 socket reachability: hostNetwork pod reaching daemon socket / shim sockets | T5.1 | Code-verified only | Medium | **Done** (14.6) — all checks pass on a live daemon |
-| V-7 | T6 metadata-bomb PoC: oversized labels rejected end-to-end | T6.5 | Code-verified only | Low | Queued |
+| V-7 | T6 metadata-bomb PoC: oversized labels rejected end-to-end | T6.5 | Code-verified only | Low | **Done** (14.7) — cap enforced end-to-end (import + daemon API) |
 | V-8 | T1 crafted-image pull suite: symlink/parent-dir/deep-path cases end-to-end | T1 | Static audit only | Medium | Queued |
 | V-9 | T4 mock-registry harness: redirects, foreign URLs, netpolicy enforcement at runtime | T4 | Static audit only | Low | Queued |
 | V-10 | T2 spec-diff harness: crafted image config to generated OCI spec | T2 | Static audit only | Low | Queued |
@@ -507,6 +507,27 @@ Operational notes: protojson omits zero values (SANDBOX_READY, CONTAINER_RUNNING
 `namespaceOptions.network = NODE` in this cri-api; the sandbox hostname must be empty for
 NODE network (runc refuses to set a hostname without a private UTS namespace). Serial-log
 evidence in the disposable VM; not retained.
+
+### 14.7 V-7: T6.5 metadata bomb — PASS (label cap enforced end-to-end)
+
+`nix run .#test-metadata-bomb-vm`. The same OCI fixture (nix/crafted/metadata-bomb-image.nix)
+built twice — a `containerd.io/snapshot/max-size` layer-descriptor annotation of 4100 chars
+(key 29 B + value 4100 B = 4129 B > the 4096 B cap: the vector) and of 4000 chars
+(4029 B ≤ cap: the control). The images store is exercised directly over the daemon API with
+grpcurl + the vendored `images.proto` (`-H "containerd-namespace: default"`). All checks pass:
+
+| Store | Path | Result |
+| :-- | :-- | :-- |
+| snapshots | oversized annotation via `ctr images import` (the same inheritance vector as V-2, on the default snapshotter) | REJECTED at import: `failed to prepare extraction snapshot … info.Labels` citing `greater than maximum size` — the bomb never reaches bolt (not stored, not truncated) |
+| snapshots | under-cap control import | PASS: imported + unpacked; the annotation lands intact on the committed layer snapshot (4000-byte value read back via `ctr snapshot label`) |
+| images | `Images/Create` with a 4200-char label over the daemon API | REJECTED: `image.Labels: label key and value length (4204 bytes) greater than maximum size (4096 bytes), key: bomb: invalid argument` |
+| images | `Images/Create` with an under-cap label | PASS: stored, `Images/Get` reads it back (the store path is live, not merely erroring) |
+
+**Confirmed empirically (was code-verified only):** the 4096 B label cap holds end-to-end on
+the image-reachable path (untrusted image → snapshot labels) and over the daemon API
+(images store) — the metadata-bomb DoS T6.5 recorded is bounded at the store boundary. No
+T6 record changes. Note: `validateTarget` accepts format-only descriptors (no blob-existence
+check), so the API probe needed no real content — Create is metadata-only by design.
 
 ## 15. Summary report (plan deliverable D3)
 

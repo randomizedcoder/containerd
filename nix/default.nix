@@ -55,6 +55,7 @@ in
     vm-unpack-error = microvms.vms.unpack-error;
     vm-erofs-max-size = microvms.vms.erofs-max-size;
     vm-cri-socket-reachability = microvms.vms.cri-socket-reachability;
+    vm-metadata-bomb = microvms.vms.metadata-bomb;
   };
 
   apps = {
@@ -62,6 +63,7 @@ in
     test-unpack-error-vm = microvms.apps.test-unpack-error-vm;
     test-erofs-max-size-vm = microvms.apps.test-erofs-max-size-vm;
     test-cri-socket-reachability-vm = microvms.apps.test-cri-socket-reachability-vm;
+    test-metadata-bomb-vm = microvms.apps.test-metadata-bomb-vm;
   };
 
   devShells.review = pkgs.mkShell {

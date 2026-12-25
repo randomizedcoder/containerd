@@ -20,6 +20,12 @@
 #                     foundation for the later flavors (V-5/V-10). CRI is
 #                     driven with grpcurl + the vendored api.proto; the
 #                     pause fixture stands in for the pinned sandbox image.
+#   metadata-bomb V-7 T6.5 untrusted labels capped at 4096 B end-to-end:
+#                     the V-2 snapshot-label vector rejected at import
+#                     (oversized containerd.io/snapshot/* annotation), the
+#                     under-cap control stored intact, and the images store
+#                     rejecting oversized labels over the daemon API
+#                     (grpcurl + the vendored images.proto).
 #
 {
   pkgs,
@@ -45,6 +51,30 @@ let
   };
   # The vendored CRI api.proto (self-contained, no imports) for grpcurl.
   criApiProto = ../../vendor/k8s.io/cri-api/pkg/apis/runtime/v1/api.proto;
+
+  # The vendored containerd images API protos for grpcurl (V-7): the
+  # service proto imports "types/descriptor.proto" relative to the import
+  # path root, so the two land in one dir.
+  containerdImagesProto = pkgs.runCommand "containerd-images-api-protos" { } ''
+    mkdir -p $out/types
+    cp ${../../vendor/github.com/containerd/containerd/api/services/images/v1/images.proto} $out/images.proto
+    cp ${../../vendor/github.com/containerd/containerd/api/types/descriptor.proto} $out/types/descriptor.proto
+  '';
+
+  # V-7 metadata-bomb fixtures: the same OCI image twice, differing only in
+  # the containerd.io/snapshot/max-size annotation value — 4100 chars
+  # (key+value 4129 B > 4096 cap: the vector) vs 4000 chars (4029 B <= cap:
+  # the control that must import cleanly).
+  craftedBombOversized = import ../crafted/metadata-bomb-image.nix {
+    inherit pkgs lib;
+    name = "docker.io/library/sr-v7-bomb-oversized:latest";
+    annotationValue = lib.concatStrings (lib.replicate 4100 "a");
+  };
+  craftedBombControl = import ../crafted/metadata-bomb-image.nix {
+    inherit pkgs lib;
+    name = "docker.io/library/sr-v7-bomb-control:latest";
+    annotationValue = lib.concatStrings (lib.replicate 4000 "a");
+  };
 
   mkVm =
     args:
@@ -193,6 +223,35 @@ let
     ];
     failPattern = "CONTAINERD_VM_.*_FAIL";
   };
+
+  #
+  # metadata-bomb (V-7, T6.5)
+  #
+  # Untrusted labels capped at 4096 B end-to-end: the image-reachable
+  # snapshots path (layer-descriptor annotation inherited into snapshot
+  # labels — the same vector as V-2) rejects an oversized value at import,
+  # stores an under-cap one intact; the images store rejects oversized
+  # labels over the daemon API (grpcurl + the vendored images.proto).
+  #
+  metadataBombVm = mkVm {
+    sink = "metadata-bomb";
+    hostname = "containerd-metadata-bomb";
+    inherit craftedBombOversized craftedBombControl containerdImagesProto;
+  };
+  metadataBombCheck = mkVmCheck {
+    name = "metadata-bomb";
+    vm = metadataBombVm;
+    sentinels = [
+      "CONTAINERD_VM_DAEMON_UP_PASS"
+      "CONTAINERD_VM_IMPORT_REJECTED_PASS"
+      "CONTAINERD_VM_REJECTION_MESSAGE_PASS"
+      "CONTAINERD_VM_IMPORT_CONTROL_PASS"
+      "CONTAINERD_VM_CONTROL_LABEL_PASS"
+      "CONTAINERD_VM_IMAGE_LABEL_REJECTED_PASS"
+      "CONTAINERD_VM_IMAGE_LABEL_ACCEPTED_PASS"
+    ];
+    failPattern = "CONTAINERD_VM_.*_FAIL";
+  };
 in
 {
   vms = {
@@ -200,6 +259,7 @@ in
     unpack-error = unpackErrorVm;
     erofs-max-size = erofsMaxSizeVm;
     cri-socket-reachability = criSocketReachabilityVm;
+    metadata-bomb = metadataBombVm;
   };
 
   apps = {
@@ -207,6 +267,7 @@ in
     test-unpack-error-vm = unpackErrorCheck.app;
     test-erofs-max-size-vm = erofsMaxSizeCheck.app;
     test-cri-socket-reachability-vm = criSocketReachabilityCheck.app;
+    test-metadata-bomb-vm = metadataBombCheck.app;
   };
 
   checks = {
@@ -214,5 +275,6 @@ in
     vm-unpack-error = unpackErrorCheck.check;
     vm-erofs-max-size = erofsMaxSizeCheck.check;
     vm-cri-socket-reachability = criSocketReachabilityCheck.check;
+    vm-metadata-bomb = metadataBombCheck.check;
   };
 }

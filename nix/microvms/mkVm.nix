@@ -33,6 +33,14 @@
 #                 Driven with grpcurl + the vendored cri-api api.proto.
 #                 The foundation for the other CRI flavors (V-5/V-10): see
 #                 criChecks.
+#   metadata-bomb V-7: T6.5. Untrusted labels are capped at 4096 B
+#                 (key+value) at every metadata store. The image-reachable
+#                 path is the containerd.io/snapshot/* layer-descriptor
+#                 annotation inherited into snapshot labels (same vector as
+#                 V-2): an oversized one must be rejected at import with
+#                 "greater than maximum size" — not stored, not truncated.
+#                 The images store is exercised directly over the daemon
+#                 API (grpcurl + the vendored images.proto).
 #
 # expectRedaction (default false): flip to true when running the unpack-error
 # flavor against the SR-1-002 fix branch; the assertion inverts to demand that
@@ -62,6 +70,14 @@
   # The vendored k8s.io/cri-api api.proto (self-contained, no imports) used
   # by the cri sink to drive the CRI services with grpcurl.
   criApiProto ? null,
+  # nix/crafted metadata-bomb fixtures (nix/crafted/metadata-bomb-image.nix
+  # built twice: oversized vector + under-cap control) for the V-7 sink.
+  craftedBombOversized ? null,
+  craftedBombControl ? null,
+  # A directory with the vendored containerd images API protos
+  # (images.proto + types/descriptor.proto) used by the V-7 sink to drive
+  # the images service with grpcurl.
+  containerdImagesProto ? null,
   # Assertion suite for the cri sink (see the header).
   criChecks ? "socket-reachability",
   # Extra daemon PATH packages (e.g. e2fsprogs for the mkfs transform).
@@ -75,17 +91,21 @@
   vcpu ? 2,
   hostname ? "containerd-review",
 }:
-assert lib.assertMsg (sink == "baseline" || sink == "unpack-error" || sink == "erofs-max-size" || sink == "cri") "mkVm: unknown sink ${sink}";
+assert lib.assertMsg (sink == "baseline" || sink == "unpack-error" || sink == "erofs-max-size" || sink == "cri" || sink == "metadata-bomb") "mkVm: unknown sink ${sink}";
 assert lib.assertMsg (sink != "unpack-error" || craftedImage != null) "mkVm: unpack-error sink requires craftedImage";
 assert lib.assertMsg (sink != "erofs-max-size" || craftedErofsImage != null) "mkVm: erofs-max-size sink requires craftedErofsImage";
 assert lib.assertMsg (sink != "cri" || craftedPauseImage != null) "mkVm: cri sink requires craftedPauseImage";
 assert lib.assertMsg (sink != "cri" || criApiProto != null) "mkVm: cri sink requires criApiProto";
 assert lib.assertMsg (sink != "cri" || criChecks == "socket-reachability") "mkVm: unknown criChecks ${toString criChecks}";
+assert lib.assertMsg (sink != "metadata-bomb" || craftedBombOversized != null) "mkVm: metadata-bomb sink requires craftedBombOversized";
+assert lib.assertMsg (sink != "metadata-bomb" || craftedBombControl != null) "mkVm: metadata-bomb sink requires craftedBombControl";
+assert lib.assertMsg (sink != "metadata-bomb" || containerdImagesProto != null) "mkVm: metadata-bomb sink requires containerdImagesProto";
 let
   isBaseline = sink == "baseline";
   isUnpackError = sink == "unpack-error";
   isErofsMaxSize = sink == "erofs-max-size";
   isCri = sink == "cri";
+  isMetadataBomb = sink == "metadata-bomb";
 
   # The config under test. baseline/unpack-error keep the documented defaults
   # (config-default snapshotter is overlayfs, debug off, metrics off) so the
@@ -838,11 +858,144 @@ let
     '';
   };
 
+  # T6.5 (V-7): untrusted labels are capped at 4096 B (key+value) at every
+  # metadata store. The image-reachable path is the containerd.io/snapshot/*
+  # layer-descriptor annotation inherited into snapshot labels (the same
+  # inheritance V-2 confirmed); the snapshots store validates it at unpack.
+  # The images store is exercised directly over the daemon API. Three parts:
+  #   1. the vector is REJECTED with the cap message — not stored, not
+  #      silently truncated (the bomb never reaches bolt);
+  #   2. the control (same fixture, value under the cap) imports cleanly and
+  #      the label lands intact on the committed layer snapshot;
+  #   3. the images store: an oversized label on an image record is
+  #      rejected (Images/Create), an under-cap one is stored + read back.
+  metadataBombSelfTest = pkgs.writeShellApplication {
+    name = "containerd-review-metadata-bomb-self-test";
+    runtimeInputs = with pkgs; [
+      coreutils
+      gawk
+      gnugrep
+      gnused
+      grpcurl
+      containerdPackage
+    ];
+    text = ''
+      set -u
+      FAILURES=0
+      ${waitSocket}
+
+      echo "=== V-7 metadata bomb: untrusted labels capped at 4096 B (T6.5) ==="
+      # grpcurl needs the images API protos in an import-path dir
+      # (images.proto + types/descriptor.proto from the vendored api).
+      cp -r ${lib.escapeShellArg containerdImagesProto} /tmp/imgproto
+
+      # grpcurl wrapper: img <service.Method> <payload> -> stdout (stderr
+      # flows to the caller so failures land in the captured evidence).
+      # -H carries the required containerd-namespace header.
+      img() {
+        grpcurl -plaintext -unix -H "containerd-namespace: default" \
+          -import-path /tmp/imgproto -proto images.proto \
+          -d "$2" /run/containerd/containerd.sock "$1"
+      }
+
+      # 1. THE VECTOR: a layer-descriptor annotation whose key+value exceeds
+      #    the 4096 B cap (key 29 B + value 4100 B = 4129 B), inherited into
+      #    snapshot labels by the unpacker. The import must be rejected with
+      #    the cap message.
+      RC=0
+      OUT=$(ctr images import ${lib.escapeShellArg craftedBombOversized} 2>&1) || RC=$?
+      echo "--- oversized-annotation import output begin ---"
+      echo "$OUT"
+      echo "--- oversized-annotation import output end ---"
+      if [ $RC -ne 0 ]; then
+        echo "CONTAINERD_VM_IMPORT_REJECTED_PASS: oversized-label image rejected at import (rc=$RC)"
+      else
+        echo "CONTAINERD_VM_IMPORT_REJECTED_FAIL: oversized-label image was imported"
+        FAILURES=$((FAILURES+1))
+      fi
+      if echo "$OUT" | grep -q "greater than maximum size"; then
+        echo "CONTAINERD_VM_REJECTION_MESSAGE_PASS: rejection cites the 4096 B cap"
+      else
+        echo "CONTAINERD_VM_REJECTION_MESSAGE_FAIL: cap text missing from the rejection"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 2. CONTROL (same fixture, value 4000 B: total 4029 <= 4096): the
+      #    import succeeds and the annotation is inherited into the committed
+      #    snapshot's labels, intact (the same readback as V-2).
+      RC=0
+      OUT=$(ctr images import ${lib.escapeShellArg craftedBombControl} 2>&1) || RC=$?
+      echo "--- control import output begin ---"
+      echo "$OUT"
+      echo "--- control import output end ---"
+      if [ $RC -eq 0 ]; then
+        echo "CONTAINERD_VM_IMPORT_CONTROL_PASS: under-cap image imported and unpacked"
+      else
+        echo "CONTAINERD_VM_IMPORT_CONTROL_FAIL: control import failed"
+        FAILURES=$((FAILURES+1))
+      fi
+      CHAIN=$(ctr snapshot ls | awk 'NR>1 && tolower($NF)=="committed" {print $1}' | head -1)
+      LABELS=$(ctr snapshot label "$CHAIN" 2>&1) || true
+      echo "--- committed snapshot labels begin ---"
+      echo "$LABELS"
+      echo "--- committed snapshot labels end ---"
+      VAL=$(echo "$LABELS" | tr ',' '\n' | sed -n 's/^containerd.io\/snapshot\/max-size=//p')
+      if [ "''${#VAL}" = "4000" ]; then
+        echo "CONTAINERD_VM_CONTROL_LABEL_PASS: annotation inherited into the snapshot label, value intact (4000 B)"
+      else
+        echo "CONTAINERD_VM_CONTROL_LABEL_FAIL: unexpected label readback (len=''${#VAL})"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 3. THE IMAGES STORE over the daemon API: an image record with an
+      #    oversized label is rejected (metadata validateImage), while an
+      #    under-cap one is stored and reads back. The target descriptor is
+      #    format-only metadata (validateTarget checks shape, not blob
+      #    existence), so a zero digest + size 2 suffice.
+      BOMB=$(head -c 4200 /dev/zero | tr '\0' b)
+      ZERO64=$(head -c 64 /dev/zero | tr '\0' 0)
+      RC=0
+      OUT=$(img containerd.services.images.v1.Images/Create "{\"image\":{\"name\":\"v7-bomb-image\",\"labels\":{\"bomb\":\"$BOMB\"},\"target\":{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"sha256:$ZERO64\",\"size\":\"2\"}}}" 2>&1) || RC=$?
+      echo "--- oversized image-label Create output begin ---"
+      echo "$OUT"
+      echo "--- oversized image-label Create output end ---"
+      if [ $RC -ne 0 ] && echo "$OUT" | grep -q "greater than maximum size"; then
+        echo "CONTAINERD_VM_IMAGE_LABEL_REJECTED_PASS: images store rejected the oversized label"
+      else
+        echo "CONTAINERD_VM_IMAGE_LABEL_REJECTED_FAIL: oversized image label accepted (rc=$RC)"
+        FAILURES=$((FAILURES+1))
+      fi
+      RC=0
+      OUT=$(img containerd.services.images.v1.Images/Create "{\"image\":{\"name\":\"v7-control-image\",\"labels\":{\"note\":\"ok\"},\"target\":{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"sha256:$ZERO64\",\"size\":\"2\"}}}" 2>&1) || RC=$?
+      GET=$(img containerd.services.images.v1.Images/Get "{\"name\":\"v7-control-image\"}" 2>&1) || true
+      echo "--- control image-label Create+Get output begin ---"
+      echo "$OUT"
+      echo "$GET"
+      echo "--- control image-label Create+Get output end ---"
+      if [ $RC -eq 0 ] && echo "$GET" | grep -q '"ok"'; then
+        echo "CONTAINERD_VM_IMAGE_LABEL_ACCEPTED_PASS: under-cap image label stored and read back"
+      else
+        echo "CONTAINERD_VM_IMAGE_LABEL_ACCEPTED_FAIL: under-cap image label not stored (rc=$RC)"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      if [ "$FAILURES" -eq 0 ]; then
+        echo "OVERALL: PASS"
+      else
+        echo "OVERALL: FAIL ($FAILURES checks)"
+        journalctl -u containerd --no-pager | tail -n 40 || true
+      fi
+      sleep 2
+      systemctl poweroff
+    '';
+  };
+
   selfTest =
     if isBaseline then baselineSelfTest
     else if isUnpackError then unpackErrorSelfTest
     else if isErofsMaxSize then erofsMaxSizeSelfTest
     else if isCri then criSelfTest
+    else if isMetadataBomb then metadataBombSelfTest
     else throw "mkVm: no self-test for sink ${sink}";
 in
 (nixpkgs.lib.nixosSystem {
