@@ -309,6 +309,45 @@ let
   };
 
   #
+  # cri-stream-soak (V-5, T7.1)
+  #
+  # Streaming lifecycle soak: 25 rounds of 6 concurrent ExecSyncs
+  # (quick/slow/marker/non-zero-exit — the shared execInternal lifecycle)
+  # plus the request-timeout SIGKILL path, an Exec/Attach/PortForward
+  # token storm against the cri-streaming request cache, and pre/post
+  # goroutine dumps from the debug socket (enabled by this flavor's
+  # config as the observation instrument) diffed for leaks: no lingering
+  # exec/attach/resize/drain frames, bounded goroutine count delta.
+  #
+  criStreamSoakVm = mkVm {
+    sink = "cri";
+    hostname = "containerd-cri-stream-soak";
+    criChecks = "stream-soak";
+    craftedPauseImage = craftedPause;
+    inherit criApiProto;
+    craftedSpecProbeImage = craftedSpecProbe;
+  };
+  criStreamSoakCheck = mkVmCheck {
+    name = "cri-stream-soak";
+    vm = criStreamSoakVm;
+    sentinels = [
+      "CONTAINERD_VM_DAEMON_UP_PASS"
+      "CONTAINERD_VM_DEBUG_UP_PASS"
+      "CONTAINERD_VM_FIXTURES_IMPORTED_PASS"
+      "CONTAINERD_VM_RUNP_PASS"
+      "CONTAINERD_VM_SANDBOX_READY_PASS"
+      "CONTAINERD_VM_CONTAINER_RUNNING_PASS"
+      "CONTAINERD_VM_BASELINE_DUMP_PASS"
+      "CONTAINERD_VM_SOAK_EXEC_PASS"
+      "CONTAINERD_VM_SOAK_TIMEOUT_PASS"
+      "CONTAINERD_VM_SOAK_STREAMS_PASS"
+      "CONTAINERD_VM_NO_LINGERING_PASS"
+      "CONTAINERD_VM_GOROUTINE_DELTA_PASS"
+    ];
+    failPattern = "CONTAINERD_VM_.*_FAIL";
+  };
+
+  #
   # metadata-bomb (V-7, T6.5)
   #
   # Untrusted labels capped at 4096 B end-to-end: the image-reachable
@@ -372,6 +411,7 @@ in
     erofs-max-size = erofsMaxSizeVm;
     cri-socket-reachability = criSocketReachabilityVm;
     cri-spec-diff = criSpecDiffVm;
+    cri-stream-soak = criStreamSoakVm;
     metadata-bomb = metadataBombVm;
     pull-escape = pullEscapeVm;
   };
@@ -382,6 +422,7 @@ in
     test-erofs-max-size-vm = erofsMaxSizeCheck.app;
     test-cri-socket-reachability-vm = criSocketReachabilityCheck.app;
     test-cri-spec-diff-vm = criSpecDiffCheck.app;
+    test-cri-stream-soak-vm = criStreamSoakCheck.app;
     test-metadata-bomb-vm = metadataBombCheck.app;
     test-pull-escape-vm = pullEscapeCheck.app;
   };
@@ -392,6 +433,7 @@ in
     vm-erofs-max-size = erofsMaxSizeCheck.check;
     vm-cri-socket-reachability = criSocketReachabilityCheck.check;
     vm-cri-spec-diff = criSpecDiffCheck.check;
+    vm-cri-stream-soak = criStreamSoakCheck.check;
     vm-metadata-bomb = metadataBombCheck.check;
     vm-pull-escape = pullEscapeCheck.check;
   };

@@ -58,6 +58,7 @@ in
     vm-metadata-bomb = microvms.vms.metadata-bomb;
     vm-pull-escape = microvms.vms.pull-escape;
     vm-cri-spec-diff = microvms.vms.cri-spec-diff;
+    vm-cri-stream-soak = microvms.vms.cri-stream-soak;
   };
 
   apps = {
@@ -68,6 +69,7 @@ in
     test-metadata-bomb-vm = microvms.apps.test-metadata-bomb-vm;
     test-pull-escape-vm = microvms.apps.test-pull-escape-vm;
     test-cri-spec-diff-vm = microvms.apps.test-cri-spec-diff-vm;
+    test-cri-stream-soak-vm = microvms.apps.test-cri-stream-soak-vm;
   };
 
   devShells.review = pkgs.mkShell {

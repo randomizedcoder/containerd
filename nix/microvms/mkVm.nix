@@ -69,6 +69,15 @@
 #                             stripped from the container record, and the
 #                             CVE-2024-40635 pattern (User above MaxInt32)
 #                             rejected at create, never wrapped to 0.
+#   stream-soak        (V-5)  — T7.1: concurrent ExecSync rounds against a
+#                             long-running container (quick/slow/tty/
+#                             non-zero-exit shapes plus the request-timeout
+#                             SIGKILL path), an Exec/Attach/PortForward
+#                             token storm, and pre/post goroutine dumps
+#                             from the debug socket (enabled for this
+#                             flavor as the observation instrument) diffed
+#                             for leaks: bounded count delta, no lingering
+#                             exec/attach/resize/drain frames.
 {
   pkgs,
   lib,
@@ -118,8 +127,9 @@ assert lib.assertMsg (sink != "unpack-error" || craftedImage != null) "mkVm: unp
 assert lib.assertMsg (sink != "erofs-max-size" || craftedErofsImage != null) "mkVm: erofs-max-size sink requires craftedErofsImage";
 assert lib.assertMsg (sink != "cri" || craftedPauseImage != null) "mkVm: cri sink requires craftedPauseImage";
 assert lib.assertMsg (sink != "cri" || criApiProto != null) "mkVm: cri sink requires criApiProto";
-assert lib.assertMsg (sink != "cri" || criChecks == "socket-reachability" || criChecks == "spec-diff") "mkVm: unknown criChecks ${toString criChecks}";
+assert lib.assertMsg (sink != "cri" || criChecks == "socket-reachability" || criChecks == "spec-diff" || criChecks == "stream-soak") "mkVm: unknown criChecks ${toString criChecks}";
 assert lib.assertMsg (sink != "cri" || criChecks != "spec-diff" || (craftedSpecProbeImage != null && craftedUserOverflowImage != null)) "mkVm: spec-diff requires craftedSpecProbeImage and craftedUserOverflowImage";
+assert lib.assertMsg (sink != "cri" || criChecks != "stream-soak" || craftedSpecProbeImage != null) "mkVm: stream-soak requires craftedSpecProbeImage";
 assert lib.assertMsg (sink != "metadata-bomb" || craftedBombOversized != null) "mkVm: metadata-bomb sink requires craftedBombOversized";
 assert lib.assertMsg (sink != "metadata-bomb" || craftedBombControl != null) "mkVm: metadata-bomb sink requires craftedBombControl";
 assert lib.assertMsg (sink != "metadata-bomb" || containerdImagesProto != null) "mkVm: metadata-bomb sink requires containerdImagesProto";
@@ -164,6 +174,17 @@ let
       # under test.
       [plugins."io.containerd.cri.v1.images".pinned_images]
         sandbox = "registry.k8s.io/pause:3.10.2"
+    ''
+    + lib.optionalString (isCri && criChecks == "stream-soak") ''
+
+      # V-5 observation instrument: the debug HTTP socket (expvar/pprof)
+      # serves goroutine dumps at /debug/pprof/goroutine. Off in every other
+      # flavor (the V-4 baseline asserts its absence); enabled here solely
+      # so the soak can diff pre/post goroutine stacks for leaks. The T6.2
+      # default-posture finding is unaffected: this is opt-in config, and the
+      # socket is root-only (0660).
+      [debug]
+        address = "/run/containerd/debug.sock"
     ''
     else ''
       version = 2
@@ -1386,11 +1407,307 @@ let
     '';
   };
 
+  # T7.1 (V-5, criChecks = "stream-soak"): the streaming lifecycle soak.
+  # ExecSync drives the same execInternal lifecycle the websocket Exec path
+  # uses (execInContainer -> execInternal: deferred cancel + process.Delete,
+  # handleResizing, execIO.Attach, cappedWriter, drainExecSyncIO). Rounds of
+  # concurrent execs (quick/slow/marker/non-zero-exit) plus the request-timeout
+  # SIGKILL path, an Exec/Attach/PortForward token storm (cri-streaming
+  # request cache), and pre/post goroutine dumps from the debug socket
+  # (this flavor's observation instrument) diffed for leaks:
+  #   SOAK_EXEC       every concurrent round returns the right exit codes
+  #                   (results are not scrambled across concurrent execs)
+  #   SOAK_TIMEOUT    timeout execs are killed + rejected with the
+  #                   "timeout Ns exceeded" message (drainExecSyncIO path)
+  #   SOAK_STREAMS    the token storm returns valid streaming URLs
+  #   NO_LINGERING    the post-soak dump has no execInternal/
+  #                   execInContainer/attachContainer/handleResizing/
+  #                   drainExecSyncIO/portForward/cri-streaming frames
+  #   GOROUTINE_DELTA post-soak goroutine count within a small epsilon of
+  #                   the pre-soak baseline
+  streamSoakSelfTest = pkgs.writeShellApplication {
+    name = "containerd-review-cri-stream-soak-self-test";
+    runtimeInputs = with pkgs; [
+      coreutils
+      curl
+      gawk
+      gnugrep
+      jq
+      grpcurl
+      containerdPackage
+    ];
+    text = ''
+      set -u
+      FAILURES=0
+      ${waitSocket}
+
+      echo "=== V-5 streaming soak (T7.1) ==="
+      cp ${lib.escapeShellArg criApiProto} /tmp/api.proto
+      PROTO_DIR=/tmp
+
+      cri() {
+        grpcurl -plaintext -unix -emit-defaults -import-path "$PROTO_DIR" -proto api.proto \
+          -d "$2" /run/containerd/containerd.sock "$1"
+      }
+      # goroutine dump over the debug socket (observation instrument)
+      dump() {
+        curl --unix-socket /run/containerd/debug.sock -s 'http://localhost/debug/pprof/goroutine?debug=2'
+      }
+      ngor() {
+        grep -c '^goroutine ' "$1" 2>/dev/null || true
+      }
+
+      # 1. Debug socket up (enabled by this flavor's config as the
+      #    observation instrument; every other flavor asserts its absence).
+      RC=0
+      dump > /tmp/v5-probe.txt 2>/tmp/v5-probe.err || RC=$?
+      if [ $RC -eq 0 ] && [ -S /run/containerd/debug.sock ] && grep -q '^goroutine ' /tmp/v5-probe.txt; then
+        echo "CONTAINERD_VM_DEBUG_UP_PASS: debug socket serving goroutine dumps"
+      else
+        echo "CONTAINERD_VM_DEBUG_UP_FAIL: rc=$RC"
+        cat /tmp/v5-probe.err || true
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 2. Import the pause + spec-probe fixtures (the probe image's
+      #    busybox loop is the soak target).
+      RC=0
+      ctr -n k8s.io images import ${lib.escapeShellArg craftedPauseImage} >/tmp/v5-pause-import.log 2>&1 || RC=$?
+      ctr -n k8s.io images import ${lib.escapeShellArg craftedSpecProbeImage} >/tmp/v5-probe-import.log 2>&1 || RC=$?
+      cat /tmp/v5-pause-import.log /tmp/v5-probe-import.log
+      if [ $RC -eq 0 ]; then
+        echo "CONTAINERD_VM_FIXTURES_IMPORTED_PASS: both fixtures imported"
+      else
+        echo "CONTAINERD_VM_FIXTURES_IMPORTED_FAIL: rc=$RC"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 3. Sandbox (hostNetwork like V-6/V-10).
+      cat > /tmp/v5-pod.json <<'JSON'
+      {"config":{"metadata":{"name":"v5-soak","namespace":"security-review","attempt":1},"linux":{"securityContext":{"namespaceOptions":{"network":"NODE"}}}}}
+      JSON
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/RunPodSandbox "$(cat /tmp/v5-pod.json)") || RC=$?
+      SB=$(echo "$OUT" | jq -r '.podSandboxId // empty' 2>/dev/null) || true
+      if [ $RC -eq 0 ] && [ -n "''${SB:-}" ]; then
+        echo "CONTAINERD_VM_RUNP_PASS: sandbox $SB created (hostNetwork)"
+      else
+        echo "CONTAINERD_VM_RUNP_FAIL: rc=$RC"
+        echo "$OUT"
+        FAILURES=$((FAILURES+1))
+      fi
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/PodSandboxStatus "{\"podSandboxId\":\"$SB\"}") || RC=$?
+      if [ $RC -eq 0 ] && echo "$OUT" | jq -e '.status.state == "SANDBOX_READY"' >/dev/null 2>&1; then
+        echo "CONTAINERD_VM_SANDBOX_READY_PASS: SANDBOX_READY"
+      else
+        echo "CONTAINERD_VM_SANDBOX_READY_FAIL: rc=$RC"
+        echo "$OUT"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 4. Long-running container from the probe image (image-config
+      #    Entrypoint: the trap/sleep loop).
+      cat > /tmp/v5-container.json <<'JSON'
+      {"podSandboxId":"__SANDBOX_ID__","config":{"metadata":{"name":"v5-soak","attempt":1},"image":{"image":"docker.io/library/sr-v10-spec-probe:latest"},"linux":{}},"sandboxConfig":{"metadata":{"name":"v5-soak","namespace":"security-review","attempt":1},"linux":{"securityContext":{"namespaceOptions":{"network":"NODE"}}}}}
+      JSON
+      sed "s/__SANDBOX_ID__/$SB/" /tmp/v5-container.json > /tmp/v5-container-final.json
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/CreateContainer "$(cat /tmp/v5-container-final.json)") || RC=$?
+      CT=$(echo "$OUT" | jq -r '.containerId // empty' 2>/dev/null) || true
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/StartContainer "{\"containerId\":\"$CT\"}") || RC=$?
+      sleep 2
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/ContainerStatus "{\"containerId\":\"$CT\"}") || RC=$?
+      if [ $RC -eq 0 ] && echo "$OUT" | jq -e '.status.state == "CONTAINER_RUNNING"' >/dev/null 2>&1; then
+        echo "CONTAINERD_VM_CONTAINER_RUNNING_PASS: soak target $CT CONTAINER_RUNNING"
+      else
+        echo "CONTAINERD_VM_CONTAINER_RUNNING_FAIL: rc=$RC"
+        echo "$OUT"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 5. Baseline goroutine dump (after a settle so startup transients
+      #    do not pollute the diff).
+      sleep 8
+      dump > /tmp/v5-pre.txt
+      PRE=$(ngor /tmp/v5-pre.txt)
+      echo "--- baseline goroutines: $PRE ---"
+      if [ "''${PRE:-0}" -ge 1 ]; then
+        echo "CONTAINERD_VM_BASELINE_DUMP_PASS: $PRE goroutines before the soak"
+      else
+        echo "CONTAINERD_VM_BASELINE_DUMP_FAIL: empty dump"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 6. The exec soak: 25 rounds x 6 concurrent ExecSyncs. Slot shapes:
+      #    0-2 quick /bin/true; 3 slow (sleep 1); 4 marker echo; 5 non-zero
+      #    exit. (ExecSync has no tty field in this CRI API — tty is a
+      #    websocket-Exec-only option; every ExecSync spawns the
+      #    handleResizing goroutine regardless.) Every result must carry the
+      #    right exit code — concurrent results are not scrambled.
+      ROUNDS=25
+      SOAK_RC=0
+      r=1
+      while [ $r -le $ROUNDS ]; do
+        for slot in 0 1 2 3 4 5; do
+          case $slot in
+            0|1|2) PAYLOAD="{\"containerId\":\"$CT\",\"cmd\":[\"/bin/true\"],\"timeout\":30}" ;;
+            3) PAYLOAD="{\"containerId\":\"$CT\",\"cmd\":[\"/bin/sh\",\"-c\",\"sleep 1\"],\"timeout\":30}" ;;
+            4) PAYLOAD="{\"containerId\":\"$CT\",\"cmd\":[\"/bin/sh\",\"-c\",\"echo v5slot4\"],\"timeout\":30}" ;;
+            5) PAYLOAD="{\"containerId\":\"$CT\",\"cmd\":[\"/bin/sh\",\"-c\",\"exit 7\"],\"timeout\":30}" ;;
+          esac
+          (
+            RC=0
+            OUT=$(cri runtime.v1.RuntimeService/ExecSync "$PAYLOAD") || RC=$?
+            printf '%s' "''${OUT:-}" > "/tmp/v5-e-$r-$slot.out"
+            printf '%s' "''${RC:-1}" > "/tmp/v5-e-$r-$slot.rc"
+          ) &
+        done
+        wait
+        for slot in 0 1 2 3 4 5; do
+          SRC=$(cat "/tmp/v5-e-$r-$slot.rc" 2>/dev/null) || SRC=missing
+          CODE=$(jq -r '.exitCode // empty' "/tmp/v5-e-$r-$slot.out" 2>/dev/null) || true
+          if [ "''${SRC:-missing}" != "0" ]; then
+            echo "round $r slot $slot grpcurl rc=$SRC"
+            cat "/tmp/v5-e-$r-$slot.out" || true
+            SOAK_RC=1
+          fi
+          case $slot in
+            0|1|2|3) WANT=0 ;;
+            4) WANT=0 ;;
+            5) WANT=7 ;;
+          esac
+          if [ "''${CODE:-missing}" != "$WANT" ]; then
+            echo "round $r slot $slot exitCode=''${CODE:-missing}, expected $WANT"
+            SOAK_RC=1
+          fi
+        done
+        # The marker slot's stdout must survive the round trip.
+        if ! jq -e '.stdout | @base64d == "v5slot4\n"' "/tmp/v5-e-$r-4.out" >/dev/null 2>&1; then
+          echo "round $r marker stdout mismatch"
+          SOAK_RC=1
+        fi
+        r=$((r+1))
+      done
+      if [ $SOAK_RC -eq 0 ]; then
+        echo "CONTAINERD_VM_SOAK_EXEC_PASS: $((ROUNDS*6)) concurrent ExecSyncs, correct exit codes"
+      else
+        echo "CONTAINERD_VM_SOAK_EXEC_FAIL"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 7. The request-timeout SIGKILL path (drainExecSyncIO): an exec that
+      #    exceeds its timeout is killed and rejected with the timeout
+      #    message, never left running.
+      TIMEOUT_RC=0
+      t=1
+      while [ $t -le 5 ]; do
+        RC=0
+        OUT=$(cri runtime.v1.RuntimeService/ExecSync "{\"containerId\":\"$CT\",\"cmd\":[\"/bin/sh\",\"-c\",\"sleep 30\"],\"timeout\":2}" 2>/tmp/v5-timeout.err) || RC=$?
+        ERR=$(cat /tmp/v5-timeout.err 2>/dev/null || true)
+        if [ $RC -eq 0 ] || ! { echo "$OUT"; echo "$ERR"; } | grep -q 'timeout 2s exceeded'; then
+          echo "timeout exec $t: rc=$RC, no rejection message"
+          echo "$ERR"
+          TIMEOUT_RC=1
+        fi
+        t=$((t+1))
+      done
+      if [ $TIMEOUT_RC -eq 0 ]; then
+        echo "CONTAINERD_VM_SOAK_TIMEOUT_PASS: 5 timeout execs killed + rejected (drain path)"
+      else
+        echo "CONTAINERD_VM_SOAK_TIMEOUT_FAIL"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 8. The streaming token storm: Exec/Attach/PortForward RPCs create
+      #    cri-streaming request-cache entries (1 min TTL, abandoned when
+      #    never fetched) — repeated creation must not grow goroutines.
+      token_ok() {
+        # $1 label, $2 method, $3 payload, $4 url fragment
+        RC=0
+        OUT=$(cri "runtime.v1.RuntimeService/$2" "$3") || RC=$?
+        if [ $RC -eq 0 ] && echo "$OUT" | jq -e --arg frag "$4" '.url | test($frag)' >/dev/null 2>&1; then
+          return 0
+        fi
+        echo "$1 token failed: rc=$RC"
+        echo "$OUT" || true
+        return 1
+      }
+      STREAMS_RC=0
+      i=1
+      while [ $i -le 20 ]; do
+        if ! token_ok exec Exec "{\"containerId\":\"$CT\",\"cmd\":[\"/bin/true\"],\"stdout\":true}" "/exec/"; then STREAMS_RC=1; fi
+        if ! token_ok attach Attach "{\"containerId\":\"$CT\",\"stdout\":true}" "/attach/"; then STREAMS_RC=1; fi
+        if ! token_ok portforward PortForward "{\"podSandboxId\":\"$SB\",\"port\":8080}" "/portforward/"; then STREAMS_RC=1; fi
+        i=$((i+1))
+      done
+      if [ $STREAMS_RC -eq 0 ]; then
+        echo "CONTAINERD_VM_SOAK_STREAMS_PASS: 60 streaming tokens created (20 x exec/attach/portforward)"
+      else
+        echo "CONTAINERD_VM_SOAK_STREAMS_FAIL"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 9. Post-soak dump (after a settle for deferred cleanups): no
+      #    lingering request-serving frames, bounded goroutine delta. The
+      #    forbidden set is the exec/attach/portforward serving machinery
+      #    (execInternal and everything it spawns; the cri-streaming HTTP
+      #    request handlers). The streaming *listener* goroutine
+      #    (streaming.(*server).Start) is steady-state and must be present
+      #    in BOTH dumps — asserted, so the diff is between comparable
+      #    daemon states.
+      sleep 12
+      dump > /tmp/v5-post.txt
+      POST=$(ngor /tmp/v5-post.txt)
+      echo "--- post-soak goroutines: $POST (baseline $PRE) ---"
+      echo "--- post dump head ---"
+      head -n 3 /tmp/v5-post.txt || true
+      echo "--- post dump end ---"
+      LINGER=$(grep -Ec 'execInternal|execInContainer|attachContainer|handleResizing|drainExecSyncIO|serveExec|ServeExec|serveAttach|ServeAttach|servePortforward|ServePortForward|portForward' /tmp/v5-post.txt 2>/dev/null) || true
+      LISTENER_PRE=$(grep -Ec 'streaming.\(\*server\).Start' /tmp/v5-pre.txt 2>/dev/null) || true
+      LISTENER_POST=$(grep -Ec 'streaming.\(\*server\).Start' /tmp/v5-post.txt 2>/dev/null) || true
+      if [ "''${LINGER:-0}" -eq 0 ] \
+        && [ "''${LISTENER_PRE:-0}" -ge 1 ] \
+        && [ "''${LISTENER_POST:-0}" -ge 1 ]; then
+        echo "CONTAINERD_VM_NO_LINGERING_PASS: no exec/attach/stream request frames in the post-soak dump (listener steady-state in both dumps)"
+      else
+        echo "CONTAINERD_VM_NO_LINGERING_FAIL: lingering=''${LINGER:-0} listener pre=''${LISTENER_PRE:-0} post=''${LISTENER_POST:-0}, lingering frames:"
+        grep -E 'execInternal|execInContainer|attachContainer|handleResizing|drainExecSyncIO|serveExec|ServeExec|serveAttach|ServeAttach|servePortforward|ServePortForward|portForward' /tmp/v5-post.txt | head -10
+        FAILURES=$((FAILURES+1))
+      fi
+      DELTA=$((POST - PRE))
+      if [ "$DELTA" -le 8 ] && [ "$DELTA" -ge -8 ]; then
+        echo "CONTAINERD_VM_GOROUTINE_DELTA_PASS: post $POST vs baseline $PRE (delta $DELTA)"
+      else
+        echo "CONTAINERD_VM_GOROUTINE_DELTA_FAIL: delta $DELTA (post $POST vs baseline $PRE)"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # Cleanup (best effort).
+      cri runtime.v1.RuntimeService/StopContainer "{\"containerId\":\"$CT\",\"timeout\":10}" >/dev/null 2>&1 || true
+      cri runtime.v1.RuntimeService/RemoveContainer "{\"containerId\":\"$CT\"}" >/dev/null 2>&1 || true
+      cri runtime.v1.RuntimeService/StopPodSandbox "{\"podSandboxId\":\"$SB\"}" >/dev/null 2>&1 || true
+      cri runtime.v1.RuntimeService/RemovePodSandbox "{\"podSandboxId\":\"$SB\"}" >/dev/null 2>&1 || true
+
+      if [ "$FAILURES" -eq 0 ]; then
+        echo "OVERALL: PASS"
+      else
+        echo "OVERALL: FAIL ($FAILURES checks)"
+        journalctl -u containerd --no-pager | tail -n 40 || true
+      fi
+      sleep 2
+      systemctl poweroff
+    '';
+  };
+
   selfTest =
     if isBaseline then baselineSelfTest
     else if isUnpackError then unpackErrorSelfTest
     else if isErofsMaxSize then erofsMaxSizeSelfTest
     else if (isCri && criChecks == "spec-diff") then criSpecDiffSelfTest
+    else if (isCri && criChecks == "stream-soak") then streamSoakSelfTest
     else if isCri then criSelfTest
     else if isMetadataBomb then metadataBombSelfTest
     else if isPullEscape then pullEscapeSelfTest

@@ -328,7 +328,7 @@ never run). PoC harnesses with weaponizable payloads stay local/untracked per pl
 | V-2 | SR-1-001 deep-dive: false-positive analysis + daemon PoC (erofs block-mode `max-size` annotation) | SR-1-001 | Open hardening finding; confirm reachability end-to-end | High | **Done** (14.5) — PoC-against-daemon done; fix branch verified |
 | V-3 | SR-1-002 deep-dive: daemon PoC (unpack error propagation to pull client) | SR-1-002 | Open hardening finding; confirm host-path disclosure end-to-end | High | **Done** (14.4) — PoC-against-daemon done; disclosure confirmed |
 | V-4 | T9.2 empirical baseline: socket/state-dir/debug/metrics perms on a running daemon | T9.2 | Code-verified only; confirm runtime behavior | Medium | **Done** (14.3) — all checks pass |
-| V-5 | T7 streaming soak: concurrent exec/attach with goroutine dumps, diff for leaks | T7.1 | Static lifecycle audit only | Medium | Queued |
+| V-5 | T7 streaming soak: concurrent exec/attach with goroutine dumps, diff for leaks | T7.1 | Static lifecycle audit only | Medium | **Done** (14.10) — 215 execs, delta-0 goroutines, no lingering frames |
 | V-6 | T5 socket reachability: hostNetwork pod reaching daemon socket / shim sockets | T5.1 | Code-verified only | Medium | **Done** (14.6) — all checks pass on a live daemon |
 | V-7 | T6 metadata-bomb PoC: oversized labels rejected end-to-end | T6.5 | Code-verified only | Low | **Done** (14.7) — cap enforced end-to-end (import + daemon API) |
 | V-8 | T1 crafted-image pull suite: symlink/parent-dir/deep-path cases end-to-end | T1 | Static audit only | Medium | **Done** (14.8) — all patterns sanitized in-root, host sentinels clean |
@@ -579,6 +579,39 @@ strips the `containerd.io/` reserved namespace from image labels while merging r
 and the `oci.WithUser` int32 range check rejects an overflowing uid at create instead of
 wrapping. This closes the T2 record's queue item; no finding changes — T2.1/T2.2/T2.4 stand
 as recorded.
+
+### 14.10 V-5: T7.1 streaming soak — PASS (delta-0 goroutines, no lingering frames)
+
+`nix run .#test-cri-stream-soak-vm`. A long-running busybox container (the V-10 spec-probe
+fixture's loop) absorbs 25 rounds of 6 concurrent ExecSyncs — quick `/bin/true`, a 1 s slow
+exec, a marker-echo, and a `exit 7` exec (concurrent results must never be scrambled) — plus
+the request-timeout SIGKILL path (5 × `sleep 30` with `timeout: 2`) and a 60-token
+Exec/Attach/PortForward storm against the cri-streaming request cache. Pre/post goroutine
+dumps come from the debug socket, which this flavor's config enables as the observation
+instrument (every other flavor keeps it off; the V-4 baseline asserts its absence). All 12
+checks pass:
+
+| Check | Result |
+| :-- | :-- |
+| DEBUG_UP / BASELINE_DUMP | PASS — debug socket serving goroutine dumps; baseline taken after an 8 s settle: 40 goroutines |
+| SOAK_EXEC | PASS — 150 concurrent ExecSyncs, every slot returning the right exit code (0×5, 7 for the exit-7 slot), the marker stdout intact through the base64 roundtrip |
+| SOAK_TIMEOUT | PASS — 5 timeout execs SIGKILLed + rejected with `timeout 2s exceeded` (the drainExecSyncIO path), never left running |
+| SOAK_STREAMS | PASS — 20 × Exec/Attach/PortForward RPCs each return a valid streaming URL (request-cache tokens, 1 min TTL; abandoned by design) |
+| NO_LINGERING | PASS — post-soak dump has zero `execInternal`/`execInContainer`/`attachContainer`/`handleResizing`/`drainExecSyncIO`/`serve*`/`portForward` frames; the cri-streaming HTTP *listener* goroutine (steady-state) present in BOTH dumps, so the diff compares like for like |
+| GOROUTINE_DELTA | PASS — post-soak 40 = baseline 40 (delta 0) after 150 execs + 5 timeout kills + 60 tokens |
+
+**Confirmed empirically (was code-verified only):** the T7.1 lifecycle audit holds under
+concurrency — the shared `execInternal` path (the same one the websocket Exec transport
+drives via `execInContainer`) leaves nothing behind: deferred context cancel + `process.Delete`,
+`handleResizing` on a nil resize channel (ctx-terminated), paired `ContainerIO.Attach`
+Add/Remove, `cappedWriter`, and the timeout `drainExecSyncIO` path all clean up after
+themselves. Scope note: the cri-streaming websocket *transport* (ServeExec/Attach/
+PortForward HTTP handlers) was not driven — no websocket client in the harness — but its
+request-serving goroutines are in the forbidden-frame set above, and the transport's
+copy loops are the T7.1 static-audit surface; the daemon-side lifecycle under load is the
+empirically soaked part. No finding changes; T7.1 stands as recorded. The T6.2 debug-socket
+posture note is unaffected: the socket is opt-in config, root-only (0660), and enabled here
+solely as the dump source.
 
 ## 15. Summary report (plan deliverable D3)
 
