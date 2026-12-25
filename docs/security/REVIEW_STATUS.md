@@ -333,7 +333,7 @@ never run). PoC harnesses with weaponizable payloads stay local/untracked per pl
 | V-7 | T6 metadata-bomb PoC: oversized labels rejected end-to-end | T6.5 | Code-verified only | Low | **Done** (14.7) — cap enforced end-to-end (import + daemon API) |
 | V-8 | T1 crafted-image pull suite: symlink/parent-dir/deep-path cases end-to-end | T1 | Static audit only | Medium | **Done** (14.8) — all patterns sanitized in-root, host sentinels clean |
 | V-9 | T4 mock-registry harness: redirects, foreign URLs, netpolicy enforcement at runtime | T4 | Static audit only | Low | Queued |
-| V-10 | T2 spec-diff harness: crafted image config to generated OCI spec | T2 | Static audit only | Low | Queued |
+| V-10 | T2 spec-diff harness: crafted image config to generated OCI spec | T2 | Static audit only | Low | **Done** (14.9) — every image-config process field lands in the generated spec, reserved label stripped, overflow User rejected |
 
 ### 14.2 V-1: gosec triage (advisory)
 
@@ -552,6 +552,33 @@ regression (write-through-symlink landing outside the root) would fail HOST_SENT
 T1 record changes; this closes the queue item that the in-tree `TestBreakouts` suite (38
 cases, including `SymlinkOverridePath`) already covers — the flavor is its end-to-end
 daemon-side complement.
+
+### 14.9 V-10: T2.1/T2.2/T2.4 spec-diff — PASS (image config faithfully translated, overflow rejected)
+
+`nix run .#test-cri-spec-diff-vm`. A spec-probe image (nix/crafted/spec-probe-image.nix:
+busybox-static rootfs + `/work`) whose image config carries User `1000:1000`, an env marker, a
+working dir, an Entrypoint the container runs, and two labels — one inside the `containerd.io/`
+reserved namespace, one regular. CRI `CreateContainer` sends **no** command/env/cwd/user
+overrides, so every process field in the generated OCI spec (bundle `config.json`) must come
+from the image config and nothing else. All 12 checks pass:
+
+| Check | Result |
+| :-- | :-- |
+| DAEMON_UP / CRI_UP / FIXTURES_IMPORTED / CRI_SEES_PROBE | PASS — daemon up, CRI answered, pause + spec-probe + user-overflow fixtures imported into `k8s.io`, the CRI store lists the probe image |
+| RUNP / SANDBOX_READY | PASS — hostNetwork sandbox (NODE netns, like V-6) reaches SANDBOX_READY |
+| SPEC_CREATED / SPEC_RUNNING | PASS — the probe container creates and runs from the image config alone |
+| SPEC_MATCHES | PASS — bundle `config.json`: `process.user.{uid,gid}=1000`, `process.cwd="/work"`, the env marker `SR_V10_ENV=from-image`, `process.args` exactly the image Entrypoint+Cmd (the pause loop); the reserved-namespace label is absent from the spec |
+| LABELS_STRIPPED | PASS — container record (`ctr -n k8s.io containers info`): `containerd.io/sr-v10-reserved` absent (the daemon logs it as a skipped reserved-namespace label with a "possible malicious image" warning), `sr.v10/label=ok` merged in (T2.1 BuildLabels) |
+| EXEC_FIDELITY | PASS — runtime matches the spec: ExecSync `id -u`→1000, `pwd`→/work, `printenv SR_V10_ENV`→from-image |
+| OVERFLOW_REJECTED | PASS — the CVE-2024-40635 pattern: a second image with User `2147483648` (MaxInt32+1) is rejected at CreateContainer with `invalid USER value "2147483648": uid out of range`; never wrapped to 0 |
+
+**Confirmed empirically (was code-verified only):** the CRI spec translation is a faithful
+one-way mapping of image-config values into the bundle spec (User→`process.user`,
+Env→`process.env`, WorkingDir→`process.cwd`, Entrypoint/Cmd→`process.args`), `BuildLabels`
+strips the `containerd.io/` reserved namespace from image labels while merging regular ones,
+and the `oci.WithUser` int32 range check rejects an overflowing uid at create instead of
+wrapping. This closes the T2 record's queue item; no finding changes — T2.1/T2.2/T2.4 stand
+as recorded.
 
 ## 15. Summary report (plan deliverable D3)
 
