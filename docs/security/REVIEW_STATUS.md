@@ -35,7 +35,7 @@
 | 1 | Tracks 1–4 (untrusted-input surfaces) | **Done** | Track 1 findings: SR-1-001, SR-1-002 (hardening); Tracks 2–4: no vulnerability candidates — Track 2 all fixes verified present; Track 3 restore surface removed from tree (3 CVE-2026-* sinks gone); Track 4 SSRF screening default-enforced (callscreen/netpolicy). Fixes for SR-1-001/SR-1-002 proposed in fork PRs #2/#3 |
 | 2 | Tracks 5–7 (daemon, runtime, storage) | **Done** | No vulnerability candidates across all three tracks: CVE-2020-15257 pattern absent daemon-side; RUN-003 operator-config-only; CVE-2024-25621 fix+migrations present; metadata-bomb bounded 4096 B/label at all four stores; content store digest-verified at commit with fs-verity at publish; streaming lifecycle audited with all three regression fixes verified and no new instances; ContainerLogs absent from this CRI API version. §8–§10. |
 | 3 | Tracks 8–9 + summary report (D3) | **Done** | Track 8: zero module-dependency vulns; 6 reachable stdlib findings (go1.27.4 → fixed in 1.27.5) recorded as toolchain-upgrade items; vendor tree drift-free. Track 9: docs consistency clean — no stale paths, no baseline-claim mismatches, no advisory errors. Summary report written (§15). |
-| V | Deferred verification of queued candidates | **In progress** | Queue populated (section 14); execution started 2026-12-24 in a disposable privileged docker environment |
+| V | Deferred verification of queued candidates | **Done** (2026-12-25) | All ten queue items executed to green (sections 14.2–14.11) in disposable NixOS microvms (fork-local flake on `security/phase-v-microvms`) running a daemon built from the review tree; both findings' PoCs confirmed and both fix branches verified; queue-complete note at 14.12 |
 
 ## 3. Phase 0 — setup & tooling runs (plan §8)
 
@@ -308,8 +308,9 @@ No vulnerability candidates yet. Hardening items recorded below.
 (`security/fix/<id>-<slug>`) cut from `origin/main`, with a PR targeting the fork's `main`
 only (never upstream). The fix branches carry code + tests only; this status document is
 updated on `security/review-plan` with the PR reference. Fixes are proposed as hardening for
-unverified candidates: merging is the contributor's call and does not substitute for Phase V
-verification, which stays queued below.
+unverified candidates: merging is the contributor's call. Phase V verification of both fixes
+is complete (14.4, 14.5): each PoC confirmed the behavior on the review HEAD and a `-fixed`
+VM variant (fix-branch worktree) confirmed the fix without regression.
 
 ## 14. Phase V — deferred verification queue (plan decision D4)
 
@@ -712,25 +713,28 @@ and #3. One toolchain-upgrade recommendation (Go 1.27.5) recorded from govulnche
 | go test -race (pkg/archive, core/unpack, core/diff, internal/cri server+io+opts, internal/netpolicy, core/remotes/docker, core/transfer) | All pass | T1, T2, T4, T7.1 |
 | go vet (touched packages) | Clean | fix branches |
 | Fuzz smokes (FuzzApply, FuzzImportIndex, FuzzParseHostsFile, FuzzFetcher, FuzzConvertManifest) | Pass | T1, T4 |
+| NixOS microvm harness (Phase V; 10 flavors — baseline, unpack-error + fixed variant, erofs-max-size + fixed variant, cri-socket-reachability, cri-spec-diff, cri-stream-soak, metadata-bomb, pull-escape, mock-registry) | All sentinel sets green; daemon built from the review tree (go 1.27.4, CGO off, in-tree vendor/) | sections 14.2–14.11 |
 
 ### 15.4 Findings table (provisional classification per TRIAGE_GUIDE.md)
 
 | ID | Title | Class | Status | Remediation |
 | :--- | :--- | :--- | :--- | :--- |
-| SR-1-001 | Image layer annotations under `containerd.io/snapshot/` can set the erofs writable-layer size cap (`max-size` label -> `X-containerd.mkfs.size`), enabling daemon-self disk exhaustion on erofs block-mode unpacks | Hardening (STORE-002 class) | Open / Unverified | Fork PR #2 (strip label in `layerSnapshotLabels`) |
-| SR-1-002 | Unpack error strings embed host-internal paths (snapshotter dirs) and propagate to pull clients (CRI `PullImage` -> Pod events) | Hardening (info disclosure, layout-only) | Open / Unverified | Fork PR #3 (redaction in `core/unpack`) |
+| SR-1-001 | Image layer annotations under `containerd.io/snapshot/` can set the erofs writable-layer size cap (`max-size` label -> `X-containerd.mkfs.size`), enabling daemon-self disk exhaustion on erofs block-mode unpacks | Hardening (STORE-002 class) | Confirmed (V-2, 14.5); fix verified | Fork PR #2 (strip label in `layerSnapshotLabels`) |
+| SR-1-002 | Unpack error strings embed host-internal paths (snapshotter dirs) and propagate to pull clients (CRI `PullImage` -> Pod events) | Hardening (info disclosure, layout-only) | Confirmed (V-3, 14.4); fix verified | Fork PR #3 (redaction in `core/unpack`) |
 
 ### 15.5 Recommendations
 
 1. Rebuild/release from a Go toolchain >= 1.27.5 (all 6 reachable govulncheck findings close with it);
    optionally bump `golang.org/x/net` to v0.64.0 as defense-in-depth.
-2. Merge fork PRs #2 and #3 after human review (contributor's decision; merging does not
-   substitute for Phase V verification).
-3. Run the Phase V deferred-verification queue (plan section 14 in this file) — notably the
-   streaming soak with goroutine-dump diffing, permission audit in a VM, and the SR-1-001/SR-1-002
-   deep-dives.
-4. Consider upstreaming SR-1-002 (error redaction) and the SR-1-001 approach after Phase V
-   verification, via the human contributor.
+2. Merge fork PRs #2 and #3 after human review (contributor's decision). Phase V is complete:
+   both PoCs confirmed the findings on the review HEAD (14.4, 14.5) and both fix branches were
+   verified to fix the behavior without regressing the sanctioned paths (14.4, 14.5 evidence:
+   `-fixed` VM variants).
+3. Phase V queue: **complete** (14.12) — all ten items green, including the streaming soak with
+   goroutine-dump diffing (14.10), the VM permission baseline (14.3), the CRI socket-reachability
+   audit (14.6), and the spec-diff translation checks (14.9). No finding changed classification.
+4. Consider upstreaming SR-1-002 (error redaction) and the SR-1-001 approach through the human
+   contributor, using the Phase V PoC evidence as the reproducer basis.
 
 ---
 
