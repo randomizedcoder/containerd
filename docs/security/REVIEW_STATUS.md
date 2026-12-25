@@ -331,7 +331,7 @@ never run). PoC harnesses with weaponizable payloads stay local/untracked per pl
 | V-5 | T7 streaming soak: concurrent exec/attach with goroutine dumps, diff for leaks | T7.1 | Static lifecycle audit only | Medium | Queued |
 | V-6 | T5 socket reachability: hostNetwork pod reaching daemon socket / shim sockets | T5.1 | Code-verified only | Medium | **Done** (14.6) — all checks pass on a live daemon |
 | V-7 | T6 metadata-bomb PoC: oversized labels rejected end-to-end | T6.5 | Code-verified only | Low | **Done** (14.7) — cap enforced end-to-end (import + daemon API) |
-| V-8 | T1 crafted-image pull suite: symlink/parent-dir/deep-path cases end-to-end | T1 | Static audit only | Medium | Queued |
+| V-8 | T1 crafted-image pull suite: symlink/parent-dir/deep-path cases end-to-end | T1 | Static audit only | Medium | **Done** (14.8) — all patterns sanitized in-root, host sentinels clean |
 | V-9 | T4 mock-registry harness: redirects, foreign URLs, netpolicy enforcement at runtime | T4 | Static audit only | Low | Queued |
 | V-10 | T2 spec-diff harness: crafted image config to generated OCI spec | T2 | Static audit only | Low | Queued |
 
@@ -528,6 +528,30 @@ the image-reachable path (untrusted image → snapshot labels) and over the daem
 (images store) — the metadata-bomb DoS T6.5 recorded is bounded at the store boundary. No
 T6 record changes. Note: `validateTarget` accepts format-only descriptors (no blob-existence
 check), so the API probe needed no real content — Create is metadata-only by design.
+
+### 14.8 V-8: T1.1 crafted-layer extraction suite — PASS (all patterns sanitized in-root)
+
+`nix run .#test-pull-escape-vm`. One crafted OCI image whose layer carries the TestBreakouts
+patterns (nix/crafted/pull-escape-image.nix): a write through a symlink whose target is the
+absolute `/escape-target` (CVE-2025-47290 pattern), a write through a symlink whose target
+NAMES the daemon state dir (`/var/lib/containerd`), a 6-level dot-dot entry name
+(`../../../../../../marker-v8-parentdir` — six up from the extraction root = guest `/`), an
+absolute entry name, deep-but-legal nesting, and a normal-extraction control. All checks pass:
+
+| Check | Result |
+| :-- | :-- |
+| IMPORT_COMPLETES | PASS — the hostile layer imports cleanly: the patterns are neutralized by sanitization (in-root resolution), matching T1's recorded dot-dot-collapse observation, not by rejection |
+| HOST_SENTINELS | PASS — no marker at any host destination the entries name: guest `/` (`marker-v8-parentdir`, `marker-v8-abs`), `/var/`, the daemon state dir (`/var/lib/containerd/marker-v8-state`), `/escape-target/`; the tmpmounts dir is clean after import |
+| IN_ROOT (via an active snapshot's lowerdir) | PASS — every marker present inside the committed layer snapshot: `escape-target/marker-v8-symlink` (the absolute target resolved against the root), `var/lib/containerd/marker-v8-state` (the state-dir-named target resolved in-root, under the rootfs), `marker-v8-parentdir` (dot-dot collapsed to the rootfs root), `marker-v8-abs`, `deep/a/…/f/marker-v8-deep`, plus the control |
+
+**Confirmed empirically (was code-verified only):** on a live daemon, `fs.RootPath` in-root
+resolution contains every pattern T1.1 recorded — writes through absolute-target symlinks
+land inside the rootfs (including a target naming the daemon state dir), dot-dot and absolute
+entry names collapse into the rootfs, and deep nesting materializes cleanly. The 2.1.0-style
+regression (write-through-symlink landing outside the root) would fail HOST_SENTINELS. No
+T1 record changes; this closes the queue item that the in-tree `TestBreakouts` suite (38
+cases, including `SymlinkOverridePath`) already covers — the flavor is its end-to-end
+daemon-side complement.
 
 ## 15. Summary report (plan deliverable D3)
 
