@@ -332,7 +332,7 @@ never run). PoC harnesses with weaponizable payloads stay local/untracked per pl
 | V-6 | T5 socket reachability: hostNetwork pod reaching daemon socket / shim sockets | T5.1 | Code-verified only | Medium | **Done** (14.6) — all checks pass on a live daemon |
 | V-7 | T6 metadata-bomb PoC: oversized labels rejected end-to-end | T6.5 | Code-verified only | Low | **Done** (14.7) — cap enforced end-to-end (import + daemon API) |
 | V-8 | T1 crafted-image pull suite: symlink/parent-dir/deep-path cases end-to-end | T1 | Static audit only | Medium | **Done** (14.8) — all patterns sanitized in-root, host sentinels clean |
-| V-9 | T4 mock-registry harness: redirects, foreign URLs, netpolicy enforcement at runtime | T4 | Static audit only | Low | Queued |
+| V-9 | T4 mock-registry harness: redirects, foreign URLs, netpolicy enforcement at runtime | T4 | Static audit only | Low | **Done** (14.11) — foreign urls denied pre-dial, metadata redirect blocked, clean pull unaffected |
 | V-10 | T2 spec-diff harness: crafted image config to generated OCI spec | T2 | Static audit only | Low | **Done** (14.9) — every image-config process field lands in the generated spec, reserved label stripped, overflow User rejected |
 
 ### 14.2 V-1: gosec triage (advisory)
@@ -612,6 +612,36 @@ copy loops are the T7.1 static-audit surface; the daemon-side lifecycle under lo
 empirically soaked part. No finding changes; T7.1 stands as recorded. The T6.2 debug-socket
 posture note is unaffected: the socket is opt-in config, root-only (0660), and enabled here
 solely as the dump source.
+
+### 14.11 V-9: T4.2/T4.4 mock-registry harness — PASS (netpolicy enforced at runtime, default config)
+
+`nix run .#test-mock-registry-vm`. A loopback mock registry (python stdlib, started by the
+self-test) serves three images, pulled through CRI `ImageService/PullImage` with the DEFAULT
+daemon config — the point being that the whole screening chain is the default posture (the
+local transfer plugin exports `enforce`; nil `enforce_destination_policy` → true):
+
+| Check | Result |
+| :-- | :-- |
+| MOCK_UP | PASS — registry listener (127.0.0.1:5000) + honey-token listener (127.0.0.1:5001) up; every request logged |
+| CLEAN_PULL / CLEAN_LISTED | PASS — the control image pulls and unpacks over loopback http (the documented T4.1 localhost carve-out); listed in the CRI store — screening does not break legitimate pulls |
+| FOREIGN_DENIED | PASS — a layer descriptor with off-origin urls (`http://127.0.0.1:5001/…`, `https://127.0.0.2:5001/…`) is denied before dial: 2 `destination policy denied descriptor URL` daemon log lines (both urls consulted → also empirically confirming `ignore_descriptor_urls` defaults false), then the registry-blob fallback fails the pull (extraction error — the fallback blob is not a layer) |
+| FOREIGN_NO_CALLBACK | PASS — the honey-token listener the urls name is never contacted: zero hits, proving the denial happens pre-dial (callscreen screens the request and each dialed address before connecting) |
+| REDIRECT_DENIED | PASS — a blob GET 302 to the cloud metadata address is denied by the screened registry transport (`WithTarget`-extended policy: loopback+http; 169.254.169.254 is the metadata class) with the sanitized, client-visible error: `failed to pull and unpack image …: failed to do request: destination policy: Get "http://169.254.169.254/latest/meta-data/": dial tcp 169.254.169.254:80: callscreen: blocked 169.254.169.254 port 80 (metadata): class not permitted` |
+
+**Confirmed empirically (was code-verified only):** the T4.2/T4.4 runtime posture —
+descriptor-URL requests route through the process-wide public+https client and are denied
+pre-dial for loopback targets; registry redirects are screened per request by the
+WithTarget-extended transport; denials reach the CRI client sanitized; and the default
+config enforces all of it. The SSRF screening claimed in the triage guide's scope update is
+now demonstrated end-to-end. No finding changes; T4 stands as recorded.
+
+### 14.12 Queue complete
+
+All ten Phase V items (V-1 through V-10) are **Done** (14.2–14.11): every queue item has run
+to green against a daemon built from the review tree, with evidence directories and the
+flavor commands recorded above. The two open hardening findings (SR-1-001, SR-1-002) have
+confirmed PoCs and verified fix branches (PRs #2/#3, pending the contributor's review);
+no other finding changed classification as a result of Phase V.
 
 ## 15. Summary report (plan deliverable D3)
 
