@@ -57,6 +57,7 @@ in
     vm-cri-socket-reachability = microvms.vms.cri-socket-reachability;
     vm-metadata-bomb = microvms.vms.metadata-bomb;
     vm-pull-escape = microvms.vms.pull-escape;
+    vm-cri-spec-diff = microvms.vms.cri-spec-diff;
   };
 
   apps = {
@@ -66,6 +67,7 @@ in
     test-cri-socket-reachability-vm = microvms.apps.test-cri-socket-reachability-vm;
     test-metadata-bomb-vm = microvms.apps.test-metadata-bomb-vm;
     test-pull-escape-vm = microvms.apps.test-pull-escape-vm;
+    test-cri-spec-diff-vm = microvms.apps.test-cri-spec-diff-vm;
   };
 
   devShells.review = pkgs.mkShell {

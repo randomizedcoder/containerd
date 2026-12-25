@@ -30,6 +30,13 @@
 #                     writes (CVE-2025-47290 pattern), dot-dot and absolute
 #                     entry names, deep nesting — sanitized in-root, host
 #                     sentinels clean, every marker inside the snapshot.
+#   cri + criChecks = "spec-diff"
+#                 V-10 T2.1/T2.2/T2.4 image-config to OCI spec translation:
+#                     User/Env/WorkingDir/Entrypoint+Cmd in the bundle
+#                     config.json process fields, reserved image labels
+#                     stripped from the container record, runtime fidelity
+#                     via ExecSync, and the CVE-2024-40635 User-overflow
+#                     pattern rejected at create.
 #
 {
   pkgs,
@@ -85,6 +92,33 @@ let
   # nesting, control).
   craftedPullEscape = import ../crafted/pull-escape-image.nix {
     inherit pkgs lib;
+  };
+
+  # V-10 spec-translation fixtures: the same busybox rootfs, two configs —
+  # the probe payload (User/Env/WorkingDir/Entrypoint/Labels) and the
+  # CVE-2024-40635 pattern (User above MaxInt32).
+  pauseEntrypoint = [
+    "/bin/sh"
+    "-c"
+    "trap 'exit 0' TERM; while :; do sleep 1; done"
+  ];
+  craftedSpecProbe = import ../crafted/spec-probe-image.nix {
+    inherit pkgs lib;
+    name = "docker.io/library/sr-v10-spec-probe:latest";
+    user = "1000:1000";
+    env = [ "SR_V10_ENV=from-image" ];
+    workingDir = "/work";
+    labels = {
+      "containerd.io/sr-v10-reserved" = "must-not-survive";
+      "sr.v10/label" = "ok";
+    };
+    entrypoint = pauseEntrypoint;
+  };
+  craftedUserOverflow = import ../crafted/spec-probe-image.nix {
+    inherit pkgs lib;
+    name = "docker.io/library/sr-v10-user-overflow:latest";
+    user = "2147483648";
+    entrypoint = pauseEntrypoint;
   };
 
   mkVm =
@@ -236,6 +270,45 @@ let
   };
 
   #
+  # cri-spec-diff (V-10, T2.1/T2.2/T2.4)
+  #
+  # Image-config values translated into the generated OCI bundle spec
+  # (no CRI-request overrides): User/Env/WorkingDir/Entrypoint+Cmd land in
+  # the process fields; the reserved-namespace image label is stripped
+  # from the container record while the regular one merges; runtime
+  # fidelity via ExecSync; and the CVE-2024-40635 pattern (User above
+  # MaxInt32) is rejected at create with "out of range".
+  #
+  criSpecDiffVm = mkVm {
+    sink = "cri";
+    hostname = "containerd-cri-spec-diff";
+    criChecks = "spec-diff";
+    craftedPauseImage = craftedPause;
+    inherit criApiProto;
+    craftedSpecProbeImage = craftedSpecProbe;
+    craftedUserOverflowImage = craftedUserOverflow;
+  };
+  criSpecDiffCheck = mkVmCheck {
+    name = "cri-spec-diff";
+    vm = criSpecDiffVm;
+    sentinels = [
+      "CONTAINERD_VM_DAEMON_UP_PASS"
+      "CONTAINERD_VM_CRI_UP_PASS"
+      "CONTAINERD_VM_FIXTURES_IMPORTED_PASS"
+      "CONTAINERD_VM_CRI_SEES_PROBE_PASS"
+      "CONTAINERD_VM_RUNP_PASS"
+      "CONTAINERD_VM_SANDBOX_READY_PASS"
+      "CONTAINERD_VM_SPEC_CREATED_PASS"
+      "CONTAINERD_VM_SPEC_RUNNING_PASS"
+      "CONTAINERD_VM_SPEC_MATCHES_PASS"
+      "CONTAINERD_VM_LABELS_STRIPPED_PASS"
+      "CONTAINERD_VM_EXEC_FIDELITY_PASS"
+      "CONTAINERD_VM_OVERFLOW_REJECTED_PASS"
+    ];
+    failPattern = "CONTAINERD_VM_.*_FAIL";
+  };
+
+  #
   # metadata-bomb (V-7, T6.5)
   #
   # Untrusted labels capped at 4096 B end-to-end: the image-reachable
@@ -298,6 +371,7 @@ in
     unpack-error = unpackErrorVm;
     erofs-max-size = erofsMaxSizeVm;
     cri-socket-reachability = criSocketReachabilityVm;
+    cri-spec-diff = criSpecDiffVm;
     metadata-bomb = metadataBombVm;
     pull-escape = pullEscapeVm;
   };
@@ -307,6 +381,7 @@ in
     test-unpack-error-vm = unpackErrorCheck.app;
     test-erofs-max-size-vm = erofsMaxSizeCheck.app;
     test-cri-socket-reachability-vm = criSocketReachabilityCheck.app;
+    test-cri-spec-diff-vm = criSpecDiffCheck.app;
     test-metadata-bomb-vm = metadataBombCheck.app;
     test-pull-escape-vm = pullEscapeCheck.app;
   };
@@ -316,6 +391,7 @@ in
     vm-unpack-error = unpackErrorCheck.check;
     vm-erofs-max-size = erofsMaxSizeCheck.check;
     vm-cri-socket-reachability = criSocketReachabilityCheck.check;
+    vm-cri-spec-diff = criSpecDiffCheck.check;
     vm-metadata-bomb = metadataBombCheck.check;
     vm-pull-escape = pullEscapeCheck.check;
   };

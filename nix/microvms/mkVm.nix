@@ -60,8 +60,15 @@
 # demand that the image annotation does NOT reach the snapshot metadata.
 #
 # criChecks (default "socket-reachability"): the assertion suite the cri sink
-# runs. Only one value exists today (V-6); later flavors (streaming soak,
-# spec-diff) will add modes sharing this CRI foundation.
+# runs. Values:
+#   socket-reachability (V-6) — the CVE-2020-15257 posture battery
+#   spec-diff          (V-10) — T2.1/T2.2/T2.4: image-config values
+#                             (User/Env/WorkingDir/Entrypoint+Cmd/Labels)
+#                             translated into the generated OCI bundle
+#                             config.json, reserved-namespace image labels
+#                             stripped from the container record, and the
+#                             CVE-2024-40635 pattern (User above MaxInt32)
+#                             rejected at create, never wrapped to 0.
 {
   pkgs,
   lib,
@@ -89,6 +96,10 @@
   containerdImagesProto ? null,
   # nix/crafted pull/extraction-escape fixture for the V-8 sink.
   craftedPullEscapeImage ? null,
+  # nix/crafted spec-probe/user-overflow fixtures for the cri sink with
+  # criChecks = "spec-diff" (V-10, T2.1/T2.2/T2.4).
+  craftedSpecProbeImage ? null,
+  craftedUserOverflowImage ? null,
   # Assertion suite for the cri sink (see the header).
   criChecks ? "socket-reachability",
   # Extra daemon PATH packages (e.g. e2fsprogs for the mkfs transform).
@@ -107,7 +118,8 @@ assert lib.assertMsg (sink != "unpack-error" || craftedImage != null) "mkVm: unp
 assert lib.assertMsg (sink != "erofs-max-size" || craftedErofsImage != null) "mkVm: erofs-max-size sink requires craftedErofsImage";
 assert lib.assertMsg (sink != "cri" || craftedPauseImage != null) "mkVm: cri sink requires craftedPauseImage";
 assert lib.assertMsg (sink != "cri" || criApiProto != null) "mkVm: cri sink requires criApiProto";
-assert lib.assertMsg (sink != "cri" || criChecks == "socket-reachability") "mkVm: unknown criChecks ${toString criChecks}";
+assert lib.assertMsg (sink != "cri" || criChecks == "socket-reachability" || criChecks == "spec-diff") "mkVm: unknown criChecks ${toString criChecks}";
+assert lib.assertMsg (sink != "cri" || criChecks != "spec-diff" || (craftedSpecProbeImage != null && craftedUserOverflowImage != null)) "mkVm: spec-diff requires craftedSpecProbeImage and craftedUserOverflowImage";
 assert lib.assertMsg (sink != "metadata-bomb" || craftedBombOversized != null) "mkVm: metadata-bomb sink requires craftedBombOversized";
 assert lib.assertMsg (sink != "metadata-bomb" || craftedBombControl != null) "mkVm: metadata-bomb sink requires craftedBombControl";
 assert lib.assertMsg (sink != "metadata-bomb" || containerdImagesProto != null) "mkVm: metadata-bomb sink requires containerdImagesProto";
@@ -1131,10 +1143,254 @@ let
     '';
   };
 
+  # T2.1/T2.2/T2.4 (V-10, criChecks = "spec-diff"): image-config values →
+  # generated OCI spec. A spec-probe image carries User 1000:1000, an env
+  # marker, WorkingDir /work, an Entrypoint the container runs, and two labels
+  # (one in the containerd.io/ reserved namespace, one regular). CRI
+  # CreateContainer sends NO command/env/cwd/user overrides, so every process
+  # field must come from the image config. Assertions:
+  #   SPEC_MATCHES      bundle config.json: process.user.{uid,gid}=1000,
+  #                     process.cwd=/work, process.env carries the marker,
+  #                     process.args == image Entrypoint+Cmd
+  #   LABELS_STRIPPED   container record: reserved image label absent,
+  #                     regular image label present (BuildLabels merge)
+  #   EXEC_FIDELITY     runtime matches the spec: ExecSync id -u -> 1000,
+  #                     pwd -> /work, env marker set
+  #   OVERFLOW_REJECTED CVE-2024-40635 pattern: User "2147483648"
+  #                     (MaxInt32+1) rejected at create with "out of range",
+  #                     never wrapped to 0
+  criSpecDiffSelfTest = pkgs.writeShellApplication {
+    name = "containerd-review-cri-spec-diff-self-test";
+    runtimeInputs = with pkgs; [
+      coreutils
+      findutils
+      gawk
+      gnugrep
+      jq
+      util-linux
+      grpcurl
+      containerdPackage
+    ];
+    text = ''
+      set -u
+      FAILURES=0
+      ${waitSocket}
+
+      echo "=== V-10 image-config to OCI spec translation (T2.1/T2.2/T2.4) ==="
+      cp ${lib.escapeShellArg criApiProto} /tmp/api.proto
+      PROTO_DIR=/tmp
+
+      cri() {
+        grpcurl -plaintext -unix -emit-defaults -import-path "$PROTO_DIR" -proto api.proto \
+          -d "$2" /run/containerd/containerd.sock "$1"
+      }
+      execsync() {
+        cri runtime.v1.RuntimeService/ExecSync "{\"containerId\":\"$1\",\"cmd\":$2,\"timeout\":30}"
+      }
+      dec() {
+        echo "$1" | jq -r '.stdout // empty' 2>/dev/null | base64 -d 2>/dev/null || true
+      }
+
+      # 1. CRI up (plugin registered by default).
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/Version '{}') || RC=$?
+      if [ $RC -eq 0 ] && echo "$OUT" | jq -e '.runtimeName' >/dev/null 2>&1; then
+        echo "CONTAINERD_VM_CRI_UP_PASS: RuntimeService/Version answered"
+      else
+        echo "CONTAINERD_VM_CRI_UP_FAIL: rc=$RC"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 2. Import the pause, spec-probe and user-overflow fixtures into k8s.io.
+      RC=0
+      ctr -n k8s.io images import ${lib.escapeShellArg craftedPauseImage} >/tmp/v10-pause-import.log 2>&1 || RC=$?
+      ctr -n k8s.io images import ${lib.escapeShellArg craftedSpecProbeImage} >/tmp/v10-probe-import.log 2>&1 || RC=$?
+      ctr -n k8s.io images import ${lib.escapeShellArg craftedUserOverflowImage} >/tmp/v10-overflow-import.log 2>&1 || RC=$?
+      cat /tmp/v10-pause-import.log /tmp/v10-probe-import.log /tmp/v10-overflow-import.log
+      if [ $RC -eq 0 ]; then
+        echo "CONTAINERD_VM_FIXTURES_IMPORTED_PASS: all three fixtures imported"
+      else
+        echo "CONTAINERD_VM_FIXTURES_IMPORTED_FAIL: rc=$RC"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 3. Wait for the CRI store to see the spec-probe image (event monitor).
+      seen=0
+      i=0
+      while [ $i -lt 30 ]; do
+        OUT=$(cri runtime.v1.ImageService/ListImages '{}') || true
+        if echo "$OUT" | grep -q 'docker.io/library/sr-v10-spec-probe:latest'; then
+          seen=1
+          break
+        fi
+        sleep 1
+        i=$((i+1))
+      done
+      if [ $seen -eq 1 ]; then
+        echo "CONTAINERD_VM_CRI_SEES_PROBE_PASS: spec-probe image in the CRI store"
+      else
+        echo "CONTAINERD_VM_CRI_SEES_PROBE_FAIL: image never appeared"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 4. Sandbox (hostNetwork, like V-6 — NODE network in this cri-api).
+      cat > /tmp/v10-pod.json <<'JSON'
+      {"config":{"metadata":{"name":"v10-probe","namespace":"security-review","attempt":1},"linux":{"securityContext":{"namespaceOptions":{"network":"NODE"}}}}}
+      JSON
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/RunPodSandbox "$(cat /tmp/v10-pod.json)") || RC=$?
+      SB=$(echo "$OUT" | jq -r '.podSandboxId // empty' 2>/dev/null) || true
+      if [ $RC -eq 0 ] && [ -n "''${SB:-}" ]; then
+        echo "CONTAINERD_VM_RUNP_PASS: sandbox $SB created"
+      else
+        echo "CONTAINERD_VM_RUNP_FAIL: rc=$RC"
+        echo "$OUT"
+        FAILURES=$((FAILURES+1))
+      fi
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/PodSandboxStatus "{\"podSandboxId\":\"$SB\"}" ) || RC=$?
+      if [ $RC -eq 0 ] && echo "$OUT" | jq -e '.status.state == "SANDBOX_READY"' >/dev/null 2>&1; then
+        echo "CONTAINERD_VM_SANDBOX_READY_PASS: SANDBOX_READY"
+      else
+        echo "CONTAINERD_VM_SANDBOX_READY_FAIL: rc=$RC"
+        echo "$OUT"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 5. Create + start the spec container with NO overrides: every
+      #    process field must come from the image config.
+      cat > /tmp/v10-container.json <<'JSON'
+      {"podSandboxId":"__SANDBOX_ID__","config":{"metadata":{"name":"v10-spec","attempt":1},"image":{"image":"docker.io/library/sr-v10-spec-probe:latest"},"linux":{}},"sandboxConfig":{"metadata":{"name":"v10-probe","namespace":"security-review","attempt":1},"linux":{"securityContext":{"namespaceOptions":{"network":"NODE"}}}}}
+      JSON
+      sed "s/__SANDBOX_ID__/$SB/" /tmp/v10-container.json > /tmp/v10-container-final.json
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/CreateContainer "$(cat /tmp/v10-container-final.json)") || RC=$?
+      echo "--- spec create begin ---"
+      echo "$OUT"
+      echo "--- spec create end ---"
+      CT=$(echo "$OUT" | jq -r '.containerId // empty' 2>/dev/null) || true
+      if [ $RC -eq 0 ] && [ -n "''${CT:-}" ]; then
+        echo "CONTAINERD_VM_SPEC_CREATED_PASS: container $CT"
+      else
+        echo "CONTAINERD_VM_SPEC_CREATED_FAIL: rc=$RC"
+        FAILURES=$((FAILURES+1))
+      fi
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/StartContainer "{\"containerId\":\"$CT\"}") || RC=$?
+      sleep 3
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/ContainerStatus "{\"containerId\":\"$CT\"}") || RC=$?
+      if [ $RC -eq 0 ] && echo "$OUT" | jq -e '.status.state == "CONTAINER_RUNNING"' >/dev/null 2>&1; then
+        echo "CONTAINERD_VM_SPEC_RUNNING_PASS: spec container CONTAINER_RUNNING"
+      else
+        echo "CONTAINERD_VM_SPEC_RUNNING_FAIL: rc=$RC"
+        echo "$OUT"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 6. The generated OCI spec (bundle config.json): the image-config
+      #    values landed in the process fields.
+      BUNDLE=/run/containerd/io.containerd.runtime.v2.task/k8s.io/''${CT:-none}
+      echo "--- bundle config.json begin ---"
+      cat "$BUNDLE/config.json" 2>/dev/null || true
+      echo "--- bundle config.json end ---"
+      SPEC_OK=1
+      if [ -f "$BUNDLE/config.json" ]; then
+        jq -e '.process.cwd == "/work"' "$BUNDLE/config.json" >/dev/null 2>&1 || { echo "cwd mismatch"; SPEC_OK=0; }
+        jq -e '.process.user.uid == 1000 and .process.user.gid == 1000' "$BUNDLE/config.json" >/dev/null 2>&1 || { echo "user mismatch"; SPEC_OK=0; }
+        jq -e '(.process.env | index("SR_V10_ENV=from-image")) != null' "$BUNDLE/config.json" >/dev/null 2>&1 || { echo "env missing"; SPEC_OK=0; }
+        jq -e --arg expected "trap 'exit 0' TERM; while :; do sleep 1; done" '.process.args == ["/bin/sh","-c",$expected]' "$BUNDLE/config.json" >/dev/null 2>&1 || { echo "args mismatch"; SPEC_OK=0; }
+        grep -q 'containerd.io/sr-v10-reserved' "$BUNDLE/config.json" && { echo "reserved label leaked into the spec"; SPEC_OK=0; }
+      else
+        echo "bundle config.json not found"
+        SPEC_OK=0
+      fi
+      if [ $SPEC_OK -eq 1 ]; then
+        echo "CONTAINERD_VM_SPEC_MATCHES_PASS: process fields translated from the image config only"
+      else
+        echo "CONTAINERD_VM_SPEC_MATCHES_FAIL"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 7. The container record labels: reserved image label stripped,
+      #    regular image label merged (BuildLabels).
+      RC=0
+      INFO=$(ctr -n k8s.io containers info "''${CT:-none}" 2>/tmp/v10-ctr.err) || RC=$?
+      echo "--- container record begin ---"
+      echo "$INFO"
+      echo "--- container record end ---"
+      if [ $RC -eq 0 ] \
+        && echo "$INFO" | jq -e '.Labels["containerd.io/sr-v10-reserved"] == null' >/dev/null 2>&1 \
+        && echo "$INFO" | jq -e '.Labels["sr.v10/label"] == "ok"' >/dev/null 2>&1; then
+        echo "CONTAINERD_VM_LABELS_STRIPPED_PASS: reserved image label stripped, regular label merged"
+      else
+        echo "CONTAINERD_VM_LABELS_STRIPPED_FAIL"
+        cat /tmp/v10-ctr.err || true
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 8. Runtime fidelity: the running process matches the spec.
+      RC=0
+      OUT=$(execsync "$CT" '["/bin/sh","-c","id -u; pwd; printenv SR_V10_ENV"]') || RC=$?
+      PROBE=$(dec "$OUT") || true
+      echo "--- exec probe begin ---"
+      echo "$PROBE"
+      echo "--- exec probe end ---"
+      if [ $RC -eq 0 ] \
+        && echo "$PROBE" | grep -q '^1000$' \
+        && echo "$PROBE" | grep -q '^/work$' \
+        && echo "$PROBE" | grep -q '^from-image$'; then
+        echo "CONTAINERD_VM_EXEC_FIDELITY_PASS: uid 1000, cwd /work, env marker set at runtime"
+      else
+        echo "CONTAINERD_VM_EXEC_FIDELITY_FAIL: rc=$RC"
+        echo "$OUT"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 9. The CVE-2024-40635 pattern: User above MaxInt32 must be rejected
+      #    at create (oci.WithUser range check), never wrapped to 0.
+      cat > /tmp/v10-overflow.json <<'JSON'
+      {"podSandboxId":"__SANDBOX_ID__","config":{"metadata":{"name":"v10-overflow","attempt":1},"image":{"image":"docker.io/library/sr-v10-user-overflow:latest"},"linux":{}},"sandboxConfig":{"metadata":{"name":"v10-probe","namespace":"security-review","attempt":1},"linux":{"securityContext":{"namespaceOptions":{"network":"NODE"}}}}}
+      JSON
+      sed "s/__SANDBOX_ID__/$SB/" /tmp/v10-overflow.json > /tmp/v10-overflow-final.json
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/CreateContainer "$(cat /tmp/v10-overflow-final.json)" 2>/tmp/v10-overflow.err) || RC=$?
+      ERR=$(cat /tmp/v10-overflow.err 2>/dev/null || true)
+      echo "--- overflow create begin ---"
+      echo "$OUT"
+      echo "$ERR"
+      echo "--- overflow create end ---"
+      # grpcurl puts the rpc error on stderr; the rejection message must
+      # come from oci.WithUser's range check.
+      if [ $RC -ne 0 ] && { echo "$OUT"; echo "$ERR"; } | grep -q "out of range"; then
+        echo "CONTAINERD_VM_OVERFLOW_REJECTED_PASS: User above MaxInt32 rejected (uid out of range)"
+      else
+        echo "CONTAINERD_VM_OVERFLOW_REJECTED_FAIL: oversized user accepted (rc=$RC)"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # Cleanup (best effort).
+      cri runtime.v1.RuntimeService/StopContainer "{\"containerId\":\"$CT\",\"timeout\":10}" >/dev/null 2>&1 || true
+      cri runtime.v1.RuntimeService/RemoveContainer "{\"containerId\":\"$CT\"}" >/dev/null 2>&1 || true
+      cri runtime.v1.RuntimeService/StopPodSandbox "{\"podSandboxId\":\"$SB\"}" >/dev/null 2>&1 || true
+      cri runtime.v1.RuntimeService/RemovePodSandbox "{\"podSandboxId\":\"$SB\"}" >/dev/null 2>&1 || true
+
+      if [ "$FAILURES" -eq 0 ]; then
+        echo "OVERALL: PASS"
+      else
+        echo "OVERALL: FAIL ($FAILURES checks)"
+        journalctl -u containerd --no-pager | tail -n 40 || true
+      fi
+      sleep 2
+      systemctl poweroff
+    '';
+  };
+
   selfTest =
     if isBaseline then baselineSelfTest
     else if isUnpackError then unpackErrorSelfTest
     else if isErofsMaxSize then erofsMaxSizeSelfTest
+    else if (isCri && criChecks == "spec-diff") then criSpecDiffSelfTest
     else if isCri then criSelfTest
     else if isMetadataBomb then metadataBombSelfTest
     else if isPullEscape then pullEscapeSelfTest
