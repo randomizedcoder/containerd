@@ -26,6 +26,10 @@
 #                     under-cap control stored intact, and the images store
 #                     rejecting oversized labels over the daemon API
 #                     (grpcurl + the vendored images.proto).
+#   pull-escape   V-8 T1.1 crafted-layer extraction suite: through-symlink
+#                     writes (CVE-2025-47290 pattern), dot-dot and absolute
+#                     entry names, deep nesting — sanitized in-root, host
+#                     sentinels clean, every marker inside the snapshot.
 #
 {
   pkgs,
@@ -74,6 +78,13 @@ let
     inherit pkgs lib;
     name = "docker.io/library/sr-v7-bomb-control:latest";
     annotationValue = lib.concatStrings (lib.replicate 4000 "a");
+  };
+
+  # V-8 pull/extraction-escape fixture: the TestBreakouts patterns in one
+  # layer (through-symlink writes, dot-dot and absolute entry names, deep
+  # nesting, control).
+  craftedPullEscape = import ../crafted/pull-escape-image.nix {
+    inherit pkgs lib;
   };
 
   mkVm =
@@ -252,6 +263,34 @@ let
     ];
     failPattern = "CONTAINERD_VM_.*_FAIL";
   };
+
+  #
+  # pull-escape (V-8, T1.1)
+  #
+  # The TestBreakouts patterns end-to-end: through-symlink writes with
+  # absolute targets (one naming the daemon state dir), a 6-level
+  # dot-dot entry name, an absolute entry name, deep legal nesting, and
+  # a normal-extraction control. Expected: import completes (sanitized,
+  # not rejected), every marker lands INSIDE the layer snapshot, and no
+  # marker at the host destinations the entries name.
+  #
+  pullEscapeVm = mkVm {
+    sink = "pull-escape";
+    hostname = "containerd-pull-escape";
+    craftedPullEscapeImage = craftedPullEscape;
+  };
+  pullEscapeCheck = mkVmCheck {
+    name = "pull-escape";
+    vm = pullEscapeVm;
+    sentinels = [
+      "CONTAINERD_VM_DAEMON_UP_PASS"
+      "CONTAINERD_VM_IMPORT_COMPLETES_PASS"
+      "CONTAINERD_VM_HOST_SENTINELS_PASS"
+      "CONTAINERD_VM_PREPARE_PASS"
+      "CONTAINERD_VM_IN_ROOT_PASS"
+    ];
+    failPattern = "CONTAINERD_VM_.*_FAIL";
+  };
 in
 {
   vms = {
@@ -260,6 +299,7 @@ in
     erofs-max-size = erofsMaxSizeVm;
     cri-socket-reachability = criSocketReachabilityVm;
     metadata-bomb = metadataBombVm;
+    pull-escape = pullEscapeVm;
   };
 
   apps = {
@@ -268,6 +308,7 @@ in
     test-erofs-max-size-vm = erofsMaxSizeCheck.app;
     test-cri-socket-reachability-vm = criSocketReachabilityCheck.app;
     test-metadata-bomb-vm = metadataBombCheck.app;
+    test-pull-escape-vm = pullEscapeCheck.app;
   };
 
   checks = {
@@ -276,5 +317,6 @@ in
     vm-erofs-max-size = erofsMaxSizeCheck.check;
     vm-cri-socket-reachability = criSocketReachabilityCheck.check;
     vm-metadata-bomb = metadataBombCheck.check;
+    vm-pull-escape = pullEscapeCheck.check;
   };
 }

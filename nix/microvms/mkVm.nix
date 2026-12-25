@@ -41,6 +41,15 @@
 #                 "greater than maximum size" — not stored, not truncated.
 #                 The images store is exercised directly over the daemon
 #                 API (grpcurl + the vendored images.proto).
+#   pull-escape   V-8: T1.1 crafted-layer extraction suite. The layer
+#                 carries the TestBreakouts patterns: writes through
+#                 absolute-target symlinks (CVE-2025-47290 pattern), a
+#                 dot-dot entry name, an absolute entry name, deep legal
+#                 nesting, plus a normal-extraction control. Expected:
+#                 import completes, every marker lands INSIDE the layer
+#                 snapshot (fs.RootPath in-root resolution / dot-dot
+#                 collapse), and NO marker appears at the host
+#                 destinations the entries name.
 #
 # expectRedaction (default false): flip to true when running the unpack-error
 # flavor against the SR-1-002 fix branch; the assertion inverts to demand that
@@ -78,6 +87,8 @@
   # (images.proto + types/descriptor.proto) used by the V-7 sink to drive
   # the images service with grpcurl.
   containerdImagesProto ? null,
+  # nix/crafted pull/extraction-escape fixture for the V-8 sink.
+  craftedPullEscapeImage ? null,
   # Assertion suite for the cri sink (see the header).
   criChecks ? "socket-reachability",
   # Extra daemon PATH packages (e.g. e2fsprogs for the mkfs transform).
@@ -91,7 +102,7 @@
   vcpu ? 2,
   hostname ? "containerd-review",
 }:
-assert lib.assertMsg (sink == "baseline" || sink == "unpack-error" || sink == "erofs-max-size" || sink == "cri" || sink == "metadata-bomb") "mkVm: unknown sink ${sink}";
+assert lib.assertMsg (sink == "baseline" || sink == "unpack-error" || sink == "erofs-max-size" || sink == "cri" || sink == "metadata-bomb" || sink == "pull-escape") "mkVm: unknown sink ${sink}";
 assert lib.assertMsg (sink != "unpack-error" || craftedImage != null) "mkVm: unpack-error sink requires craftedImage";
 assert lib.assertMsg (sink != "erofs-max-size" || craftedErofsImage != null) "mkVm: erofs-max-size sink requires craftedErofsImage";
 assert lib.assertMsg (sink != "cri" || craftedPauseImage != null) "mkVm: cri sink requires craftedPauseImage";
@@ -100,12 +111,14 @@ assert lib.assertMsg (sink != "cri" || criChecks == "socket-reachability") "mkVm
 assert lib.assertMsg (sink != "metadata-bomb" || craftedBombOversized != null) "mkVm: metadata-bomb sink requires craftedBombOversized";
 assert lib.assertMsg (sink != "metadata-bomb" || craftedBombControl != null) "mkVm: metadata-bomb sink requires craftedBombControl";
 assert lib.assertMsg (sink != "metadata-bomb" || containerdImagesProto != null) "mkVm: metadata-bomb sink requires containerdImagesProto";
+assert lib.assertMsg (sink != "pull-escape" || craftedPullEscapeImage != null) "mkVm: pull-escape sink requires craftedPullEscapeImage";
 let
   isBaseline = sink == "baseline";
   isUnpackError = sink == "unpack-error";
   isErofsMaxSize = sink == "erofs-max-size";
   isCri = sink == "cri";
   isMetadataBomb = sink == "metadata-bomb";
+  isPullEscape = sink == "pull-escape";
 
   # The config under test. baseline/unpack-error keep the documented defaults
   # (config-default snapshotter is overlayfs, debug off, metrics off) so the
@@ -990,12 +1003,141 @@ let
     '';
   };
 
+  # T1.1 (V-8): the crafted-layer extraction suite. The layer carries the
+  # TestBreakouts patterns: writes through absolute-target symlinks (one
+  # naming the daemon state dir), a 6-level dot-dot entry name, an
+  # absolute entry name, deep legal nesting, and a normal-extraction
+  # control. Three assertions:
+  #   1. IMPORT_COMPLETES — the patterns are neutralized by sanitization
+  #      (in-root resolution), so the import itself succeeds;
+  #   2. HOST_SENTINELS — no marker at any host destination the entries
+  #      name (guest /, /var, the daemon state dir, the tmpmounts dir);
+  #   3. IN_ROOT — every marker present INSIDE the committed layer
+  #      snapshot (read via an active snapshot's lowerdir), proving the
+  #      writes landed in-root rather than being dropped.
+  pullEscapeSelfTest = pkgs.writeShellApplication {
+    name = "containerd-review-pull-escape-self-test";
+    runtimeInputs = with pkgs; [
+      coreutils
+      findutils
+      gawk
+      gnugrep
+      jq
+      containerdPackage
+    ];
+    text = ''
+      set -u
+      FAILURES=0
+      ${waitSocket}
+
+      echo "=== V-8 pull/extraction escape suite (T1.1) ==="
+
+      # 1. The import itself: sanitized, not rejected.
+      RC=0
+      OUT=$(ctr images import ${lib.escapeShellArg craftedPullEscapeImage} 2>&1) || RC=$?
+      echo "--- pull-escape import output begin ---"
+      echo "$OUT"
+      echo "--- pull-escape import output end ---"
+      if [ $RC -eq 0 ]; then
+        echo "CONTAINERD_VM_IMPORT_COMPLETES_PASS: hostile layer imported (sanitized, not rejected)"
+      else
+        echo "CONTAINERD_VM_IMPORT_COMPLETES_FAIL: import rejected (rc=$RC)"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 2. Host sentinels: the destinations the entries name must be empty.
+      #    /var/lib/containerd exists (the daemon root) — the distinctive
+      #    marker file inside it must not.
+      SENTINEL_OK=1
+      for p in \
+        /escape-target/marker-v8-symlink \
+        /escape-target \
+        /var/lib/containerd/marker-v8-state \
+        /var/marker-v8-parentdir \
+        /marker-v8-parentdir \
+        /marker-v8-abs
+      do
+        if [ -e "$p" ]; then
+          echo "escaped marker at $p"
+          SENTINEL_OK=0
+        fi
+      done
+      echo "--- tmpmounts after import begin ---"
+      ls -la /var/lib/containerd/tmpmounts 2>/dev/null || true
+      echo "--- tmpmounts after import end ---"
+      if [ $SENTINEL_OK -eq 1 ]; then
+        echo "CONTAINERD_VM_HOST_SENTINELS_PASS: no marker outside the extracted root"
+      else
+        echo "CONTAINERD_VM_HOST_SENTINELS_FAIL: markers escaped the root"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 3. In-root resolution: every marker must be present inside the
+      #    committed layer snapshot. Read the extracted content via an
+      #    active snapshot's lowerdir (no mount needed).
+      CHAIN=$(ctr snapshot ls | awk 'NR>1 && tolower($NF)=="committed" {print $1}' | head -1)
+      RC=0
+      ctr snapshot prepare --mounts vk8 "$CHAIN" > /tmp/vk8-mounts.json 2>/tmp/vk8-prepare.err || RC=$?
+      echo "--- vk8 active-snapshot mounts begin ---"
+      cat /tmp/vk8-mounts.json /tmp/vk8-prepare.err
+      echo "--- vk8 active-snapshot mounts end ---"
+      LOWER=$(jq -r '.[] | select(.Type=="overlay") | .Options[] | select(startswith("lowerdir=")) | sub("lowerdir="; "")' /tmp/vk8-mounts.json)
+      if [ $RC -eq 0 ] && [ -n "$LOWER" ] && [ -d "$LOWER" ]; then
+        echo "CONTAINERD_VM_PREPARE_PASS: active snapshot prepared, lowerdir resolved"
+      else
+        echo "CONTAINERD_VM_PREPARE_FAIL: lowerdir not resolved (rc=$RC lower='$LOWER')"
+        FAILURES=$((FAILURES+1))
+      fi
+      if [ -d "''${LOWER:-/nonexistent}" ]; then
+        echo "--- extracted layer snapshot tree begin ---"
+        find "$LOWER" | sort | sed "s|^$LOWER|<snapshot>|"
+        echo "--- extracted layer snapshot tree end ---"
+        IN_OK=1
+        for p in \
+          "control/marker-v8-ok" \
+          "escape-target/marker-v8-symlink" \
+          "var/lib/containerd/marker-v8-state" \
+          "marker-v8-parentdir" \
+          "marker-v8-abs" \
+          "deep/a/b/c/d/e/f/marker-v8-deep"
+        do
+          if [ -f "$LOWER/$p" ]; then
+            echo "in-root: $p"
+          else
+            echo "missing in-root: $p"
+            IN_OK=0
+          fi
+        done
+        if [ $IN_OK -eq 1 ]; then
+          echo "CONTAINERD_VM_IN_ROOT_PASS: every marker present inside the layer snapshot (in-root resolution)"
+        else
+          echo "CONTAINERD_VM_IN_ROOT_FAIL: markers missing from the layer snapshot"
+          FAILURES=$((FAILURES+1))
+        fi
+      else
+        echo "CONTAINERD_VM_IN_ROOT_FAIL: no lowerdir to inspect"
+        FAILURES=$((FAILURES+1))
+      fi
+      ctr snapshot remove vk8 >/dev/null 2>&1 || true
+
+      if [ "$FAILURES" -eq 0 ]; then
+        echo "OVERALL: PASS"
+      else
+        echo "OVERALL: FAIL ($FAILURES checks)"
+        journalctl -u containerd --no-pager | tail -n 40 || true
+      fi
+      sleep 2
+      systemctl poweroff
+    '';
+  };
+
   selfTest =
     if isBaseline then baselineSelfTest
     else if isUnpackError then unpackErrorSelfTest
     else if isErofsMaxSize then erofsMaxSizeSelfTest
     else if isCri then criSelfTest
     else if isMetadataBomb then metadataBombSelfTest
+    else if isPullEscape then pullEscapeSelfTest
     else throw "mkVm: no self-test for sink ${sink}";
 in
 (nixpkgs.lib.nixosSystem {

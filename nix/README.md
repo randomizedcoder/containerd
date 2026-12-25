@@ -29,6 +29,7 @@ Pattern follows `~/Downloads/xtcp2`: thin `flake.nix`, all logic under `nix/`.
 | `erofs-max-size` | V-2 | SR-1-001: an image layer annotation `containerd.io/snapshot/max-size` becomes a committed-snapshot label, and any label-bearing active snapshot forwards it as `X-containerd.mkfs.size`, which the daemon-side mkfs transform materializes as `rwlayer.img` of that size (`expectStripped = false` on the review HEAD; flip to `true` to verify the fix branch) |
 | `cri-socket-reachability` | V-6 | T5.1 / CVE-2020-15257 posture on a live daemon: guest root (control), guest nobody (0660/0600 perms), and a hostNetwork pod (path-based sockets invisible in the pod mount ns, no abstract socket owned by containerd, bundle dirs 0700) |
 | `metadata-bomb` | V-7 | T6.5 untrusted labels capped at 4096 B end-to-end: the V-2 snapshot-label vector (oversized `containerd.io/snapshot/*` annotation) rejected at import with the cap message, the under-cap control stored intact on the committed snapshot, and the images store rejecting oversized labels over the daemon API (grpcurl + the vendored `images.proto`) |
+| `pull-escape` | V-8 | T1.1 crafted-layer extraction suite: through-symlink writes with absolute targets (CVE-2025-47290 pattern, one naming the daemon state dir), a 6-level dot-dot entry name, an absolute entry name, deep nesting — sanitized in-root (import completes, every marker inside the snapshot), host sentinels clean |
 
 ## Usage
 
@@ -39,6 +40,7 @@ $ nix run  .#test-unpack-error-vm               # SR-1-002 PoC (confirm mode)
 $ nix run  .#test-erofs-max-size-vm             # SR-1-001 PoC (confirm mode)
 $ nix run  .#test-cri-socket-reachability-vm    # V-6 socket reachability battery
 $ nix run  .#test-metadata-bomb-vm              # V-7 label-cap battery
+$ nix run  .#test-pull-escape-vm                # V-8 extraction-escape suite
 ```
 
 The CRI flavor needs no network and no crictl: the pause fixture is imported under the

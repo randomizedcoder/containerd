@@ -56,6 +56,7 @@ in
     vm-erofs-max-size = microvms.vms.erofs-max-size;
     vm-cri-socket-reachability = microvms.vms.cri-socket-reachability;
     vm-metadata-bomb = microvms.vms.metadata-bomb;
+    vm-pull-escape = microvms.vms.pull-escape;
   };
 
   apps = {
@@ -64,6 +65,7 @@ in
     test-erofs-max-size-vm = microvms.apps.test-erofs-max-size-vm;
     test-cri-socket-reachability-vm = microvms.apps.test-cri-socket-reachability-vm;
     test-metadata-bomb-vm = microvms.apps.test-metadata-bomb-vm;
+    test-pull-escape-vm = microvms.apps.test-pull-escape-vm;
   };
 
   devShells.review = pkgs.mkShell {
