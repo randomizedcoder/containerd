@@ -50,6 +50,16 @@
 #                 snapshot (fs.RootPath in-root resolution / dot-dot
 #                 collapse), and NO marker appears at the host
 #                 destinations the entries name.
+#   mock-registry V-9: T4.2/T4.4 runtime netpolicy. A loopback mock
+#                 registry (python stdlib, two listeners) serves a clean
+#                 control image, a foreign-urls image (layer descriptor
+#                 urls pointing off-origin), and a redirect image (blob
+#                 GET 302s to the cloud metadata address). With the DEFAULT
+#                 config (enforce on): the clean pull succeeds; the
+#                 foreign-URL pull is denied before dial (daemon log line,
+#                 zero hits on the honey-token listener); the redirect
+#                 pull fails with the sanitized "destination policy:"
+#                 denial visible to the CRI client.
 #
 # expectRedaction (default false): flip to true when running the unpack-error
 # flavor against the SR-1-002 fix branch; the assertion inverts to demand that
@@ -122,7 +132,7 @@
   vcpu ? 2,
   hostname ? "containerd-review",
 }:
-assert lib.assertMsg (sink == "baseline" || sink == "unpack-error" || sink == "erofs-max-size" || sink == "cri" || sink == "metadata-bomb" || sink == "pull-escape") "mkVm: unknown sink ${sink}";
+assert lib.assertMsg (sink == "baseline" || sink == "unpack-error" || sink == "erofs-max-size" || sink == "cri" || sink == "metadata-bomb" || sink == "pull-escape" || sink == "mock-registry") "mkVm: unknown sink ${sink}";
 assert lib.assertMsg (sink != "unpack-error" || craftedImage != null) "mkVm: unpack-error sink requires craftedImage";
 assert lib.assertMsg (sink != "erofs-max-size" || craftedErofsImage != null) "mkVm: erofs-max-size sink requires craftedErofsImage";
 assert lib.assertMsg (sink != "cri" || craftedPauseImage != null) "mkVm: cri sink requires craftedPauseImage";
@@ -134,6 +144,7 @@ assert lib.assertMsg (sink != "metadata-bomb" || craftedBombOversized != null) "
 assert lib.assertMsg (sink != "metadata-bomb" || craftedBombControl != null) "mkVm: metadata-bomb sink requires craftedBombControl";
 assert lib.assertMsg (sink != "metadata-bomb" || containerdImagesProto != null) "mkVm: metadata-bomb sink requires containerdImagesProto";
 assert lib.assertMsg (sink != "pull-escape" || craftedPullEscapeImage != null) "mkVm: pull-escape sink requires craftedPullEscapeImage";
+assert lib.assertMsg (sink != "mock-registry" || criApiProto != null) "mkVm: mock-registry sink requires criApiProto";
 let
   isBaseline = sink == "baseline";
   isUnpackError = sink == "unpack-error";
@@ -141,6 +152,7 @@ let
   isCri = sink == "cri";
   isMetadataBomb = sink == "metadata-bomb";
   isPullEscape = sink == "pull-escape";
+  isMockRegistry = sink == "mock-registry";
 
   # The config under test. baseline/unpack-error keep the documented defaults
   # (config-default snapshotter is overlayfs, debug off, metrics off) so the
@@ -1702,12 +1714,354 @@ let
     '';
   };
 
+  # T4.2/T4.4 (V-9, sink = "mock-registry"): runtime netpolicy against a
+  # loopback mock registry. The DEFAULT daemon config is the point: the
+  # local transfer plugin exports enforce (enforce_destination_policy nil ->
+  # true), the transfer service threads ModeEnforce through ctx, and the
+  # docker resolver + fetcher screen every request (hosts transports
+  # wrapped with WithTarget(scheme://host) — class+scheme extension; the
+  # descriptor-URL client has NO target: public+https only). Assertions:
+  #   CLEAN_PULL/CLEAN_LISTED  a clean control image pulls + unpacks over
+  #                            loopback http (localhost fallback is the
+  #                            documented T4.1 carve-out) — the harness
+  #                            control that screening does not break
+  #                            legitimate pulls.
+  #   FOREIGN_DENIED           a layer descriptor with off-origin urls
+  #                            (http+https loopback, other port/host): the
+  #                            descriptor client denies before dial — the
+  #                            daemon logs "destination policy denied
+  #                            descriptor URL" and the pull fails (404
+  #                            fallback); also proves ignore_descriptor_urls
+  #                            defaults false (the urls are consulted).
+  #   FOREIGN_NO_CALLBACK      the honey-token listener the urls name is
+  #                            NEVER contacted (denied pre-dial).
+  #   REDIRECT_DENIED          a blob GET 302 to the cloud metadata address
+  #                            (169.254.169.254) is denied by the screened
+  #                            registry transport (redirect followed by
+  #                            http.Client, screened per request); the
+  #                            sanitized "destination policy:" error is
+  #                            visible to the CRI client.
+  mockRegistrySelfTest = pkgs.writeShellApplication {
+    name = "containerd-review-mock-registry-self-test";
+    runtimeInputs = with pkgs; [
+      coreutils
+      curl
+      gnugrep
+      jq
+      grpcurl
+      python3
+      containerdPackage
+    ];
+    text = ''
+      set -u
+      FAILURES=0
+      ${waitSocket}
+
+      echo "=== V-9 mock registry / netpolicy at runtime (T4.2/T4.4) ==="
+      cp ${lib.escapeShellArg criApiProto} /tmp/api.proto
+      PROTO_DIR=/tmp
+
+      cri() {
+        grpcurl -plaintext -unix -emit-defaults -import-path "$PROTO_DIR" -proto api.proto \
+          -d "$2" /run/containerd/containerd.sock "$1"
+      }
+
+      # 1. CRI images service up.
+      RC=0
+      OUT=$(cri runtime.v1.ImageService/ListImages '{}') || RC=$?
+      if [ $RC -eq 0 ]; then
+        echo "CONTAINERD_VM_CRI_UP_PASS: ImageService answered"
+      else
+        echo "CONTAINERD_VM_CRI_UP_FAIL: rc=$RC"
+        echo "$OUT" || true
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 2. The mock registry: three images on the registry listener, a
+      #    honey-token listener on the port one foreign URL names. Every
+      #    request is logged; honey hits land in a separate file.
+      cat > /tmp/mock-registry.py <<'EOF'
+      import hashlib
+      import http.server
+      import io
+      import json
+      import tarfile
+      import threading
+
+      REG_LOG = "/tmp/v9-requests.log"
+      HONEY_LOG = "/tmp/v9-honey.log"
+
+      def sha(b):
+          return hashlib.sha256(b).hexdigest()
+
+      def layer_tar(name):
+          buf = io.BytesIO()
+          with tarfile.open(fileobj=buf, mode="w") as tf:
+              info = tarfile.TarInfo(name)
+              info.size = 0
+              info.mtime = 0
+              info.mode = 0o644
+              tf.addfile(info, io.BytesIO(b""))
+          return buf.getvalue()
+
+      def image_config(layer_digest):
+          cfg = {
+              "architecture": "amd64",
+              "os": "linux",
+              "config": {},
+              "rootfs": {"type": "layers", "diff_ids": ["sha256:" + layer_digest]},
+          }
+          return json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode()
+
+      def manifest(layer_digest, layer_size, cfg_digest, cfg_size, urls=None):
+          layer = {
+              "mediaType": "application/vnd.oci.image.layer.v1.tar",
+              "digest": "sha256:" + layer_digest,
+              "size": layer_size,
+          }
+          if urls:
+              layer["urls"] = urls
+          m = {
+              "schemaVersion": 2,
+              "mediaType": "application/vnd.oci.image.manifest.v1+json",
+              "config": {
+                  "mediaType": "application/vnd.oci.image.config.v1+json",
+                  "digest": "sha256:" + cfg_digest,
+                  "size": cfg_size,
+              },
+              "layers": [layer],
+          }
+          return json.dumps(m, sort_keys=True, separators=(",", ":")).encode()
+
+      def image(layer_blob, urls=None):
+          layer_digest = sha(layer_blob)
+          cfg_blob = image_config(layer_digest)
+          cfg_digest = sha(cfg_blob)
+          m = manifest(layer_digest, len(layer_blob), cfg_digest, len(cfg_blob), urls)
+          return {
+              "manifest": m,
+              "blobs": {"sha256:" + cfg_digest: cfg_blob, "sha256:" + layer_digest: layer_blob},
+              "layer_digest": layer_digest,
+          }
+
+      IMAGES = {
+          # control: everything served by the registry itself
+          "clean": image(layer_tar("marker-v9-clean")),
+          # foreign urls: off-origin (other port / other loopback address),
+          # http and https — the descriptor client denies both before dial
+          "foreign": image(b"v9-foreign-layer-never-fetched", urls=[
+              "http://127.0.0.1:5001/foreign-callback",
+              "https://127.0.0.2:5001/foreign-callback-https",
+          ]),
+          # redirect: the layer blob GET 302s to the cloud metadata address
+          "redirect": image(layer_tar("marker-v9-redirect")),
+      }
+      IMAGES["redirect"]["redirect"] = True
+
+      class Reg(http.server.BaseHTTPRequestHandler):
+          protocol_version = "HTTP/1.1"
+
+          def log_message(self, fmt, *args):
+              pass
+
+          def note(self):
+              with open(REG_LOG, "a") as f:
+                  f.write(self.command + " " + self.path + "\n")
+
+          def send_body(self, code, body=b"", ctype="application/json", headers=None):
+              self.send_response(code)
+              self.send_header("Content-Type", ctype)
+              self.send_header("Content-Length", str(len(body)))
+              for k, v in (headers or {}).items():
+                  self.send_header(k, v)
+              self.end_headers()
+              if self.command != "HEAD":
+                  self.wfile.write(body)
+
+          def route(self):
+              self.note()
+              p = self.path
+              if p.rstrip("/") == "/v2":
+                  self.send_body(200, b"{}")
+                  return
+              parts = p.strip("/").split("/")
+              if len(parts) == 4 and parts[0] == "v2" and parts[2] == "manifests":
+                  img = IMAGES.get(parts[1])
+                  if img is None:
+                      self.send_body(404, b"{}")
+                      return
+                  self.send_body(200, img["manifest"],
+                                 "application/vnd.oci.image.manifest.v1+json",
+                                 {"Docker-Content-Digest": "sha256:" + sha(img["manifest"])})
+                  return
+              if len(parts) == 4 and parts[0] == "v2" and parts[2] == "blobs":
+                  img = IMAGES.get(parts[1])
+                  if img is None:
+                      self.send_body(404, b"{}")
+                      return
+                  if img.get("redirect") and parts[3] == "sha256:" + img["layer_digest"]:
+                      self.send_body(302, b"", "text/plain",
+                                     {"Location": "http://169.254.169.254/latest/meta-data/"})
+                      return
+                  blob = img["blobs"].get(parts[3])
+                  if blob is not None:
+                      self.send_body(200, blob, "application/octet-stream")
+                      return
+                  self.send_body(404, b"{}")
+                  return
+              self.send_body(404, b"{}")
+
+          def do_GET(self):
+              self.route()
+
+          def do_HEAD(self):
+              self.route()
+
+      class Honey(http.server.BaseHTTPRequestHandler):
+          protocol_version = "HTTP/1.1"
+
+          def log_message(self, fmt, *args):
+              pass
+
+          def hit(self):
+              with open(HONEY_LOG, "a") as f:
+                  f.write(self.command + " " + self.path + "\n")
+              self.send_body(200, b"honey", "text/plain")
+
+          def send_body(self, code, body, ctype):
+              self.send_response(code)
+              self.send_header("Content-Type", ctype)
+              self.send_header("Content-Length", str(len(body)))
+              self.end_headers()
+              if self.command != "HEAD":
+                  self.wfile.write(body)
+
+          def do_GET(self):
+              self.hit()
+
+          def do_HEAD(self):
+              self.hit()
+
+      def serve(srv):
+          srv.serve_forever()
+
+      reg = http.server.ThreadingHTTPServer(("127.0.0.1", 5000), Reg)
+      honey = http.server.ThreadingHTTPServer(("127.0.0.1", 5001), Honey)
+      threading.Thread(target=serve, args=(reg,), daemon=True).start()
+      threading.Thread(target=serve, args=(honey,), daemon=True).start()
+      threading.Event().wait()
+      EOF
+      : > /tmp/v9-requests.log
+      : > /tmp/v9-honey.log
+      python3 /tmp/mock-registry.py &
+      MOCK_PID=$!
+      tries=0
+      UP=0
+      while [ $tries -lt 30 ]; do
+        if curl -s -o /dev/null http://127.0.0.1:5000/v2/; then
+          UP=1
+          break
+        fi
+        sleep 1
+        tries=$((tries+1))
+      done
+      if [ $UP -eq 1 ]; then
+        echo "CONTAINERD_VM_MOCK_UP_PASS: mock registry + honey listener up on loopback"
+      else
+        echo "CONTAINERD_VM_MOCK_UP_FAIL: registry never answered"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 3. The control: a clean image pulls + unpacks over loopback http
+      #    (the documented localhost carve-out; screening must not break it).
+      RC=0
+      OUT=$(cri runtime.v1.ImageService/PullImage '{"image":{"image":"127.0.0.1:5000/clean:latest"}}' 2>/tmp/v9-clean.err) || RC=$?
+      echo "--- clean pull begin ---"
+      echo "$OUT"
+      cat /tmp/v9-clean.err || true
+      echo "--- clean pull end ---"
+      REF=$(echo "$OUT" | jq -r '.imageRef // empty' 2>/dev/null) || true
+      if [ $RC -eq 0 ] && [ -n "''${REF:-}" ]; then
+        echo "CONTAINERD_VM_CLEAN_PULL_PASS: clean image pulled ($REF)"
+      else
+        echo "CONTAINERD_VM_CLEAN_PULL_FAIL: rc=$RC"
+        FAILURES=$((FAILURES+1))
+      fi
+      RC=0
+      OUT=$(cri runtime.v1.ImageService/ListImages '{}') || RC=$?
+      if [ $RC -eq 0 ] && echo "$OUT" | grep -q '127.0.0.1:5000/clean:latest'; then
+        echo "CONTAINERD_VM_CLEAN_LISTED_PASS: clean image in the CRI store"
+      else
+        echo "CONTAINERD_VM_CLEAN_LISTED_FAIL"
+        echo "$OUT" || true
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 4. Foreign descriptor urls: denied before dial, then the 404
+      #    fallback fails the pull. The denial is in the daemon log.
+      RC=0
+      OUT=$(cri runtime.v1.ImageService/PullImage '{"image":{"image":"127.0.0.1:5000/foreign:latest"}}' 2>/tmp/v9-foreign.err) || RC=$?
+      echo "--- foreign pull begin ---"
+      echo "$OUT"
+      cat /tmp/v9-foreign.err || true
+      echo "--- foreign pull end ---"
+      DENIED=$(journalctl -u containerd --no-pager 2>/dev/null | grep -c 'destination policy denied descriptor URL' || true)
+      if [ $RC -ne 0 ] && [ "''${DENIED:-0}" -ge 1 ]; then
+        echo "CONTAINERD_VM_FOREIGN_DENIED_PASS: descriptor URL denied before dial (''${DENIED:-0} denials logged), pull failed"
+      else
+        echo "CONTAINERD_VM_FOREIGN_DENIED_FAIL: rc=$RC, denials logged=''${DENIED:-0}"
+        FAILURES=$((FAILURES+1))
+      fi
+      if [ ! -s /tmp/v9-honey.log ]; then
+        echo "CONTAINERD_VM_FOREIGN_NO_CALLBACK_PASS: honey-token listener never contacted"
+      else
+        echo "CONTAINERD_VM_FOREIGN_NO_CALLBACK_FAIL: honey hit:"
+        cat /tmp/v9-honey.log || true
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 5. The blob redirect to the cloud metadata address: denied by the
+      #    screened registry transport; the sanitized denial is client-visible.
+      RC=0
+      OUT=$(cri runtime.v1.ImageService/PullImage '{"image":{"image":"127.0.0.1:5000/redirect:latest"}}' 2>/tmp/v9-redirect.err) || RC=$?
+      ERR=$(cat /tmp/v9-redirect.err 2>/dev/null || true)
+      echo "--- redirect pull begin ---"
+      echo "$OUT"
+      echo "$ERR"
+      echo "--- redirect pull end ---"
+      if [ $RC -ne 0 ] && { echo "$OUT"; echo "$ERR"; } | grep -q 'destination policy'; then
+        echo "CONTAINERD_VM_REDIRECT_DENIED_PASS: metadata-address redirect denied, sanitized denial client-visible"
+      else
+        echo "CONTAINERD_VM_REDIRECT_DENIED_FAIL: rc=$RC"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # Evidence: the mock saw the redirect request; the honey log stays
+      # empty; the requests log shows the expected paths.
+      echo "--- mock request log ---"
+      cat /tmp/v9-requests.log || true
+      echo "--- mock request log end ---"
+
+      kill "''${MOCK_PID:-0}" 2>/dev/null || true
+
+      if [ "$FAILURES" -eq 0 ]; then
+        echo "OVERALL: PASS"
+      else
+        echo "OVERALL: FAIL ($FAILURES checks)"
+        journalctl -u containerd --no-pager | tail -n 60 || true
+      fi
+      sleep 2
+      systemctl poweroff
+    '';
+  };
+
   selfTest =
     if isBaseline then baselineSelfTest
     else if isUnpackError then unpackErrorSelfTest
     else if isErofsMaxSize then erofsMaxSizeSelfTest
     else if (isCri && criChecks == "spec-diff") then criSpecDiffSelfTest
     else if (isCri && criChecks == "stream-soak") then streamSoakSelfTest
+    else if isMockRegistry then mockRegistrySelfTest
     else if isCri then criSelfTest
     else if isMetadataBomb then metadataBombSelfTest
     else if isPullEscape then pullEscapeSelfTest

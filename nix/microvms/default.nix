@@ -403,6 +403,38 @@ let
     ];
     failPattern = "CONTAINERD_VM_.*_FAIL";
   };
+
+  #
+  # mock-registry (V-9, T4.2/T4.4)
+  #
+  # Runtime netpolicy against a loopback mock registry (python stdlib:
+  # a registry listener with clean/foreign/redirect images + a
+  # honey-token listener one foreign URL names), pulled through CRI
+  # PullImage with the DEFAULT config (enforce on): the clean control
+  # pulls; foreign descriptor urls are denied before dial (daemon log
+  # line, zero honey hits); a blob 302 to the cloud metadata address is
+  # denied with the sanitized "destination policy:" error client-visible.
+  #
+  mockRegistryVm = mkVm {
+    sink = "mock-registry";
+    hostname = "containerd-mock-registry";
+    inherit criApiProto;
+  };
+  mockRegistryCheck = mkVmCheck {
+    name = "mock-registry";
+    vm = mockRegistryVm;
+    sentinels = [
+      "CONTAINERD_VM_DAEMON_UP_PASS"
+      "CONTAINERD_VM_CRI_UP_PASS"
+      "CONTAINERD_VM_MOCK_UP_PASS"
+      "CONTAINERD_VM_CLEAN_PULL_PASS"
+      "CONTAINERD_VM_CLEAN_LISTED_PASS"
+      "CONTAINERD_VM_FOREIGN_DENIED_PASS"
+      "CONTAINERD_VM_FOREIGN_NO_CALLBACK_PASS"
+      "CONTAINERD_VM_REDIRECT_DENIED_PASS"
+    ];
+    failPattern = "CONTAINERD_VM_.*_FAIL";
+  };
 in
 {
   vms = {
@@ -414,6 +446,7 @@ in
     cri-stream-soak = criStreamSoakVm;
     metadata-bomb = metadataBombVm;
     pull-escape = pullEscapeVm;
+    mock-registry = mockRegistryVm;
   };
 
   apps = {
@@ -425,6 +458,7 @@ in
     test-cri-stream-soak-vm = criStreamSoakCheck.app;
     test-metadata-bomb-vm = metadataBombCheck.app;
     test-pull-escape-vm = pullEscapeCheck.app;
+    test-mock-registry-vm = mockRegistryCheck.app;
   };
 
   checks = {
@@ -436,5 +470,6 @@ in
     vm-cri-stream-soak = criStreamSoakCheck.check;
     vm-metadata-bomb = metadataBombCheck.check;
     vm-pull-escape = pullEscapeCheck.check;
+    vm-mock-registry = mockRegistryCheck.check;
   };
 }

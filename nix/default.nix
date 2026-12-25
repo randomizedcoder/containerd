@@ -59,6 +59,7 @@ in
     vm-pull-escape = microvms.vms.pull-escape;
     vm-cri-spec-diff = microvms.vms.cri-spec-diff;
     vm-cri-stream-soak = microvms.vms.cri-stream-soak;
+    vm-mock-registry = microvms.vms.mock-registry;
   };
 
   apps = {
@@ -70,6 +71,7 @@ in
     test-pull-escape-vm = microvms.apps.test-pull-escape-vm;
     test-cri-spec-diff-vm = microvms.apps.test-cri-spec-diff-vm;
     test-cri-stream-soak-vm = microvms.apps.test-cri-stream-soak-vm;
+    test-mock-registry-vm = microvms.apps.test-mock-registry-vm;
   };
 
   devShells.review = pkgs.mkShell {

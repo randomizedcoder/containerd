@@ -32,6 +32,7 @@ Pattern follows `~/Downloads/xtcp2`: thin `flake.nix`, all logic under `nix/`.
 | `pull-escape` | V-8 | T1.1 crafted-layer extraction suite: through-symlink writes with absolute targets (CVE-2025-47290 pattern, one naming the daemon state dir), a 6-level dot-dot entry name, an absolute entry name, deep nesting — sanitized in-root (import completes, every marker inside the snapshot), host sentinels clean |
 | `cri-spec-diff` | V-10 | T2.1/T2.2/T2.4 spec translation: a probe image config (User `1000:1000`, env marker, WorkingDir, Entrypoint, a reserved + a regular label) with no CRI overrides — every process field in the bundle `config.json` comes from the image, the reserved `containerd.io/` label stripped (daemon warning), regular label merged, ExecSync runtime fidelity, and a User `2147483648` (MaxInt32+1) image rejected at create (`uid out of range`, the CVE-2024-40635 pattern) |
 | `cri-stream-soak` | V-5 | T7.1 streaming lifecycle soak: 25 rounds × 6 concurrent ExecSyncs (quick/slow/marker/non-zero-exit — exit codes never scrambled) + the request-timeout SIGKILL path + an Exec/Attach/PortForward token storm, with pre/post goroutine dumps from the debug socket (this flavor's observation instrument): post-soak count 40 = baseline 40, no lingering exec/attach/resize/drain/request frames, the streaming listener steady-state in both dumps |
+| `mock-registry` | V-9 | T4.2/T4.4 runtime netpolicy against a loopback mock registry (python stdlib): a clean control pulls over the documented localhost http carve-out; foreign layer-descriptor urls (off-origin loopback, http+https) are denied before dial (daemon log line, zero hits on the honey-token listener they name); a blob 302 to the cloud metadata address (169.254.169.254) is denied by the screened registry transport with the sanitized `destination policy:` error client-visible — all with the DEFAULT config (enforce on) |
 
 ## Usage
 
@@ -45,6 +46,7 @@ $ nix run  .#test-metadata-bomb-vm              # V-7 label-cap battery
 $ nix run  .#test-pull-escape-vm                # V-8 extraction-escape suite
 $ nix run  .#test-cri-spec-diff-vm              # V-10 image-config → OCI spec battery
 $ nix run  .#test-cri-stream-soak-vm           # V-5 streaming soak + goroutine diff
+$ nix run  .#test-mock-registry-vm             # V-9 netpolicy: foreign urls + redirect screening
 ```
 
 The CRI flavor needs no network and no crictl: the pause fixture is imported under the
