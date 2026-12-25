@@ -27,6 +27,7 @@ Pattern follows `~/Downloads/xtcp2`: thin `flake.nix`, all logic under `nix/`.
 | `baseline` | V-4 | T9.2 permission baseline empirically: root dir `0700`, state dir `0711`, socket `0660` `root:root`, content `0755`, bolt dir `0711`, `meta.db` `0644`, no debug socket, no metrics listener |
 | `unpack-error` | V-3 | SR-1-002: importing a crafted name-collision image discloses the host-internal snapshot path in the client-visible error (`expectRedaction = false` on the review HEAD; flip to `true` to verify the fix branch) |
 | `erofs-max-size` | V-2 | SR-1-001: an image layer annotation `containerd.io/snapshot/max-size` becomes a committed-snapshot label, and any label-bearing active snapshot forwards it as `X-containerd.mkfs.size`, which the daemon-side mkfs transform materializes as `rwlayer.img` of that size (`expectStripped = false` on the review HEAD; flip to `true` to verify the fix branch) |
+| `cri-socket-reachability` | V-6 | T5.1 / CVE-2020-15257 posture on a live daemon: guest root (control), guest nobody (0660/0600 perms), and a hostNetwork pod (path-based sockets invisible in the pod mount ns, no abstract socket owned by containerd, bundle dirs 0700) |
 
 ## Usage
 
@@ -35,7 +36,14 @@ $ nix build .#containerd                        # daemon from this tree
 $ nix run  .#test-baseline-vm                   # boots, asserts, powers off
 $ nix run  .#test-unpack-error-vm               # SR-1-002 PoC (confirm mode)
 $ nix run  .#test-erofs-max-size-vm             # SR-1-001 PoC (confirm mode)
+$ nix run  .#test-cri-socket-reachability-vm    # V-6 socket reachability battery
 ```
+
+The CRI flavor needs no network and no crictl: the pause fixture is imported under the
+pinned sandbox-image name (`registry.k8s.io/pause:3.10.2`) into `k8s.io`, so
+`ensurePauseImageExists` resolves it locally; CRI is driven with grpcurl + the vendored
+`k8s.io/cri-api` `api.proto`. protojson omits zero values — the driver passes
+`-emit-defaults` so SANDBOX_READY / CONTAINER_RUNNING / exitCode 0 assertions read correctly.
 
 Runners print a summary; the full serial log lands in the evidence
 directory under `~/.cache/containerd-review/<flavor>/<timestamp>/serial.log`.

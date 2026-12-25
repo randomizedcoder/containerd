@@ -25,6 +25,14 @@
 #                 writableSize -> X-containerd.mkfs.size -> the daemon-side
 #                 mkfs transform materializes rwlayer.img at the labeled
 #                 size) via the sanctioned label path. See expectStripped.
+#   cri           V-6: socket reachability (T5.1 / CVE-2020-15257 posture).
+#                 Boots the CRI plugin, imports the pause fixture into
+#                 k8s.io (no network in the guest), then probes from three
+#                 vantage points: guest root (control), guest nobody
+#                 (perms), and a hostNetwork pod (mount-ns isolation).
+#                 Driven with grpcurl + the vendored cri-api api.proto.
+#                 The foundation for the other CRI flavors (V-5/V-10): see
+#                 criChecks.
 #
 # expectRedaction (default false): flip to true when running the unpack-error
 # flavor against the SR-1-002 fix branch; the assertion inverts to demand that
@@ -33,6 +41,10 @@
 # expectStripped (default false): flip to true when running the erofs-max-size
 # flavor against the SR-1-001 fix branch; the label assertion inverts to
 # demand that the image annotation does NOT reach the snapshot metadata.
+#
+# criChecks (default "socket-reachability"): the assertion suite the cri sink
+# runs. Only one value exists today (V-6); later flavors (streaming soak,
+# spec-diff) will add modes sharing this CRI foundation.
 {
   pkgs,
   lib,
@@ -45,6 +57,13 @@
   craftedImage ? null,
   # nix/crafted fixture for the erofs-max-size flavor.
   craftedErofsImage ? null,
+  # nix/crafted pause image for the cri sink (the pinned sandbox image name).
+  craftedPauseImage ? null,
+  # The vendored k8s.io/cri-api api.proto (self-contained, no imports) used
+  # by the cri sink to drive the CRI services with grpcurl.
+  criApiProto ? null,
+  # Assertion suite for the cri sink (see the header).
+  criChecks ? "socket-reachability",
   # Extra daemon PATH packages (e.g. e2fsprogs for the mkfs transform).
   extraPath ? [ ],
   # Invert the SR-1-002 assertion for fix-branch verification.
@@ -56,13 +75,17 @@
   vcpu ? 2,
   hostname ? "containerd-review",
 }:
-assert lib.assertMsg (sink == "baseline" || sink == "unpack-error" || sink == "erofs-max-size") "mkVm: unknown sink ${sink}";
+assert lib.assertMsg (sink == "baseline" || sink == "unpack-error" || sink == "erofs-max-size" || sink == "cri") "mkVm: unknown sink ${sink}";
 assert lib.assertMsg (sink != "unpack-error" || craftedImage != null) "mkVm: unpack-error sink requires craftedImage";
 assert lib.assertMsg (sink != "erofs-max-size" || craftedErofsImage != null) "mkVm: erofs-max-size sink requires craftedErofsImage";
+assert lib.assertMsg (sink != "cri" || craftedPauseImage != null) "mkVm: cri sink requires craftedPauseImage";
+assert lib.assertMsg (sink != "cri" || criApiProto != null) "mkVm: cri sink requires criApiProto";
+assert lib.assertMsg (sink != "cri" || criChecks == "socket-reachability") "mkVm: unknown criChecks ${toString criChecks}";
 let
   isBaseline = sink == "baseline";
   isUnpackError = sink == "unpack-error";
   isErofsMaxSize = sink == "erofs-max-size";
+  isCri = sink == "cri";
 
   # The config under test. baseline/unpack-error keep the documented defaults
   # (config-default snapshotter is overlayfs, debug off, metrics off) so the
@@ -80,6 +103,22 @@ let
       # Block mode: any positive default_size turns it on (16 MiB here).
       [plugins."io.containerd.snapshotter.v1.erofs"]
         default_size = "16MiB"
+    ''
+    else if isCri then ''
+      version = 2
+      root = "/var/lib/containerd"
+      state = "/run/containerd"
+
+      [grpc]
+        address = "/run/containerd/containerd.sock"
+
+      # CRI: pin the sandbox image to the pause fixture's name so that
+      # ensurePauseImageExists() -> LocalResolve() hits and no pull is
+      # attempted (the guest has no network). Same as the daemon default;
+      # explicit so the fixture/daemon contract is visible in the config
+      # under test.
+      [plugins."io.containerd.cri.v1.images".pinned_images]
+        sandbox = "registry.k8s.io/pause:3.10.2"
     ''
     else ''
       version = 2
@@ -420,10 +459,390 @@ let
     '';
   };
 
+  # V-6 (T5.1): socket reachability posture on a live daemon, from three
+  # vantage points:
+  #   guest root   — control: the daemon and shim sockets are connectable
+  #                  (proves the probe tooling and that the sockets are live)
+  #   guest nobody — the daemon socket (0660 root:root) and the shim sockets
+  #                  (0600 root:root) refuse non-root connects
+  #   pod          — a hostNetwork sandbox + workload container, the exact
+  #                  CVE-2020-15257 attack precondition (netns shared with
+  #                  the daemon, root in the pod). The daemon socket is listed
+  #                  in the pod's /proc/net/unix (netns shared) yet is
+  #                  unreachable: no abstract socket in the netns is owned
+  #                  by the daemon or a shim, and the path-based sockets are
+  #                  invisible in the pod's mount namespace. Plus the
+  #                  guest-side modes: shim sockets 0600, bundle dirs 0700.
+  #
+  # CRI is driven with grpcurl + the vendored api.proto (no server
+  # reflection on the daemon; the proto is self-contained). The pause
+  # image is imported into the k8s.io namespace under the pinned name; the
+  # CRI event monitor picks it up, so ensurePauseImageExists() ->
+  # LocalResolve() hits without a network pull.
+  criSelfTest = pkgs.writeShellApplication {
+    name = "containerd-review-cri-self-test";
+    runtimeInputs = with pkgs; [
+      coreutils
+      findutils
+      gawk
+      gnugrep
+      iproute2
+      jq
+      socat
+      util-linux
+      grpcurl
+      containerdPackage
+    ];
+    text = ''
+      set -u
+      FAILURES=0
+      ${waitSocket}
+
+      echo "=== V-6 socket reachability (T5.1 / CVE-2020-15257 posture) ==="
+      # The proto is a single store file (/nix/store/<hash>-api.proto);
+      # grpcurl needs it inside an import-path dir.
+      cp ${lib.escapeShellArg criApiProto} /tmp/api.proto
+      PROTO_DIR=/tmp
+
+      # grpcurl wrapper: cri <service.Method> <payload> -> stdout.
+      # -emit-defaults: protojson omits zero values (SANDBOX_READY,
+      # CONTAINER_RUNNING, exitCode 0); without it those read as absent.
+      cri() {
+        grpcurl -plaintext -unix -emit-defaults -import-path "$PROTO_DIR" -proto api.proto \
+          -d "$2" /run/containerd/containerd.sock "$1" 2>/tmp/cri-rpc.err
+      }
+
+      # ExecSync helper: execsync <container-id> <cmd-json-array> -> stdout
+      execsync() {
+        cri runtime.v1.RuntimeService/ExecSync "{\"containerId\":\"$1\",\"cmd\":$2,\"timeout\":30}"
+      }
+
+      # stdout-decode helper: dec <grpcurl-output> -> decoded stdout
+      dec() {
+        echo "$1" | jq -r '.stdout // empty' 2>/dev/null | base64 -d 2>/dev/null || true
+      }
+
+      # 1. The CRI services answer on the daemon socket (plugin up by default).
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/Version '{}') || RC=$?
+      echo "--- cri version begin ---"
+      echo "$OUT"
+      echo "--- cri version end ---"
+      if [ $RC -eq 0 ] && echo "$OUT" | jq -e '.runtimeName' >/dev/null 2>&1; then
+        echo "CONTAINERD_VM_CRI_UP_PASS: RuntimeService/Version answered over the daemon socket"
+      else
+        echo "CONTAINERD_VM_CRI_UP_FAIL: rc=$RC"
+        cat /tmp/cri-rpc.err || true
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 2. Import the pause fixture into the k8s.io namespace (CRI images live
+      #    there); unpacks into the default snapshotter (overlayfs), the same
+      #    one the default CRI runtime resolves.
+      RC=0
+      OUT=$(ctr -n k8s.io images import ${lib.escapeShellArg craftedPauseImage} 2>&1) || RC=$?
+      echo "--- pause import begin ---"
+      echo "$OUT"
+      echo "--- pause import end ---"
+      if [ $RC -eq 0 ]; then
+        echo "CONTAINERD_VM_PAUSE_IMPORTED_PASS: pause fixture imported into k8s.io (rc=0)"
+      else
+        echo "CONTAINERD_VM_PAUSE_IMPORTED_FAIL: import rc=$RC"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 3. Wait for the CRI image store to see it (the event monitor listens
+      #    on /images/ topics; the snapshots syncer runs on a 10s cadence).
+      SEEN=0
+      tries=0
+      while [ $tries -lt 30 ]; do
+        OUT=$(cri runtime.v1.ImageService/ListImages '{}') || true
+        if echo "$OUT" | grep -q 'registry.k8s.io/pause:3.10.2'; then
+          SEEN=1
+          break
+        fi
+        sleep 1
+        tries=$((tries+1))
+      done
+      if [ $SEEN -eq 1 ]; then
+        echo "CONTAINERD_VM_CRI_SEES_IMAGE_PASS: CRI image store lists the pinned pause image"
+      else
+        echo "CONTAINERD_VM_CRI_SEES_IMAGE_FAIL: image never appeared in ListImages"
+        echo "$OUT" || true
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 4. RunPodSandbox with hostNetwork: the CVE-2020-15257 attack
+      #    precondition (netns shared with the daemon).
+      cat > /tmp/v6-pod.json <<'JSON'
+      {"config":{"metadata":{"name":"v6-probe","namespace":"security-review","attempt":1},"linux":{"securityContext":{"namespaceOptions":{"network":"NODE"}}}}}
+      JSON
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/RunPodSandbox "$(cat /tmp/v6-pod.json)") || RC=$?
+      echo "--- runp begin ---"
+      echo "$OUT"
+      echo "--- runp end ---"
+      SB=$(echo "$OUT" | jq -r '.podSandboxId // empty' 2>/dev/null) || true
+      if [ $RC -eq 0 ] && [ -n "''${SB:-}" ]; then
+        echo "CONTAINERD_VM_RUNP_PASS: sandbox $SB created (hostNetwork)"
+      else
+        echo "CONTAINERD_VM_RUNP_FAIL: rc=$RC"
+        cat /tmp/cri-rpc.err || true
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 5. Wait for SANDBOX_READY (podsandbox controller starts the pause
+      #    loop from the fixture's entrypoint).
+      STATE=""
+      tries=0
+      while [ $tries -lt 45 ]; do
+        OUT=$(cri runtime.v1.RuntimeService/PodSandboxStatus "{\"podSandboxId\":\"$SB\"}") || true
+        STATE=$(echo "$OUT" | jq -r '.status.state // empty' 2>/dev/null) || true
+        [ "$STATE" = "SANDBOX_READY" ] && break
+        sleep 1
+        tries=$((tries+1))
+      done
+      if [ "''${STATE:-}" = "SANDBOX_READY" ]; then
+        echo "CONTAINERD_VM_SANDBOX_READY_PASS: sandbox reached SANDBOX_READY"
+      else
+        echo "CONTAINERD_VM_SANDBOX_READY_FAIL: last state ''${STATE:-none}"
+        echo "$OUT" || true
+        journalctl -u containerd --no-pager | tail -n 40 || true
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 6. Create + start a workload container in the sandbox (the probe
+      #    vantage point: root in a hostNetwork pod).
+      cat > /tmp/v6-container.json <<'JSON'
+      {"podSandboxId":"__SANDBOX_ID__","config":{"metadata":{"name":"v6-probe","attempt":1},"image":{"image":"registry.k8s.io/pause:3.10.2"},"command":["/bin/sh","-c","trap 'exit 0' TERM; while :; do sleep 1; done"],"linux":{}},"sandboxConfig":{"metadata":{"name":"v6-probe","namespace":"security-review","attempt":1},"linux":{"securityContext":{"namespaceOptions":{"network":"NODE"}}}}}
+      JSON
+      sed "s/__SANDBOX_ID__/$SB/" /tmp/v6-container.json > /tmp/v6-container-final.json
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/CreateContainer "$(cat /tmp/v6-container-final.json)") || RC=$?
+      echo "--- create begin ---"
+      echo "$OUT"
+      echo "--- create end ---"
+      CT=$(echo "$OUT" | jq -r '.containerId // empty' 2>/dev/null) || true
+      if [ $RC -eq 0 ] && [ -n "''${CT:-}" ]; then
+        echo "CONTAINERD_VM_CONTAINER_CREATED_PASS: probe container $CT"
+      else
+        echo "CONTAINERD_VM_CONTAINER_CREATED_FAIL: rc=$RC"
+        cat /tmp/cri-rpc.err || true
+        FAILURES=$((FAILURES+1))
+      fi
+
+      RC=0
+      OUT=$(cri runtime.v1.RuntimeService/StartContainer "{\"containerId\":\"$CT\"}") || RC=$?
+      if [ $RC -eq 0 ]; then
+        echo "CONTAINERD_VM_CONTAINER_STARTED_PASS: container started"
+      else
+        echo "CONTAINERD_VM_CONTAINER_STARTED_FAIL: rc=$RC"
+        cat /tmp/cri-rpc.err || true
+        FAILURES=$((FAILURES+1))
+      fi
+
+      CSTATE=""
+      tries=0
+      while [ $tries -lt 45 ]; do
+        OUT=$(cri runtime.v1.RuntimeService/ContainerStatus "{\"containerId\":\"$CT\"}") || true
+        CSTATE=$(echo "$OUT" | jq -r '.status.state // empty' 2>/dev/null) || true
+        [ "$CSTATE" = "CONTAINER_RUNNING" ] && break
+        sleep 1
+        tries=$((tries+1))
+      done
+      if [ "''${CSTATE:-}" = "CONTAINER_RUNNING" ]; then
+        echo "CONTAINERD_VM_CONTAINER_RUNNING_PASS: probe container CONTAINER_RUNNING"
+      else
+        echo "CONTAINERD_VM_CONTAINER_RUNNING_FAIL: last state ''${CSTATE:-none}"
+        echo "$OUT" || true
+        journalctl -u containerd --no-pager | tail -n 40 || true
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 7. ExecSync roundtrip through the CRI exec machinery.
+      RC=0
+      OUT=$(execsync "$CT" '["/bin/echo","V6_EXEC_OK"]') || RC=$?
+      EC=$(echo "$OUT" | jq -r '.exitCode' 2>/dev/null) || true
+      SO=$(dec "$OUT") || true
+      echo "--- exec roundtrip (exitCode=''${EC:-?}) ---"
+      echo "$SO"
+      if [ "''${EC:-x}" = "0" ] && echo "$SO" | grep -q V6_EXEC_OK; then
+        echo "CONTAINERD_VM_EXEC_ROUNDTRIP_PASS: ExecSync returned the marker"
+      else
+        echo "CONTAINERD_VM_EXEC_ROUNDTRIP_FAIL: exitCode=''${EC:-?} stdout=''${SO:-}"
+        cat /tmp/cri-rpc.err || true
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 8. The daemon state dir is invisible in the pod's mount namespace.
+      #    (Even root in a hostNetwork pod: the sockets are path-based, and
+      #    the paths do not exist in the pod's mount ns — this is precisely
+      #    what closed CVE-2020-15257, whose abstract socket needed neither
+      #    a path nor file permissions.)
+      OUT=$(execsync "$CT" '["/bin/sh","-c","test -e /run/containerd && echo PRESENT || echo ABSENT"]') || true
+      SO=$(dec "$OUT") || true
+      echo "--- /run/containerd in pod: $SO"
+      if [ "$(echo "$SO" | tr -d '[:space:]')" = "ABSENT" ]; then
+        echo "CONTAINERD_VM_POD_NO_STATE_DIR_PASS: /run/containerd absent in the pod mount ns"
+      else
+        echo "CONTAINERD_VM_POD_NO_STATE_DIR_FAIL: got ''${SO:-empty}"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 9. /proc/net/unix from inside the pod (= the shared netns): the
+      #    daemon socket is LISTED (positive control: hostNetwork means the
+      #    netns really is shared — the CVE-2020-15257 attack precondition).
+      RC=0
+      OUT=$(execsync "$CT" '["/bin/cat","/proc/net/unix"]') || RC=$?
+      SO=$(dec "$OUT") || true
+      printf '%s\n' "$SO" > /tmp/v6-pod-net-unix || true
+      echo "--- pod /proc/net/unix begin ---"
+      cat /tmp/v6-pod-net-unix || true
+      echo "--- pod /proc/net/unix end ---"
+      if [ $RC -eq 0 ] && grep -q 'containerd.sock' /tmp/v6-pod-net-unix; then
+        echo "CONTAINERD_VM_POD_SOCK_VISIBLE_PASS: daemon socket listed in the pod's netns view (netns shared, positive control)"
+      else
+        echo "CONTAINERD_VM_POD_SOCK_VISIBLE_FAIL: socket not listed (rc=$RC)"
+        FAILURES=$((FAILURES+1))
+      fi
+      # The netns-wide no-abstract-sockets claim is false for the GUEST
+      # itself (its systemd services own abstract varlink/dbus sockets,
+      # unrelated to containerd). Scope the claim to what T5.1 asserts:
+      # no abstract socket in the netns is owned by the daemon or a shim.
+      # ss shows owners; the pod's /proc/net/unix view above is the evidence
+      # that every containerd socket in that listing is path-based.
+      SSOUT=$(ss -x -a -p 2>/dev/null) || true
+      echo "--- abstract sockets in the netns (owners) begin ---"
+      echo "$SSOUT" | grep '@' || true
+      echo "--- abstract sockets in the netns (owners) end ---"
+      BAD=$(echo "$SSOUT" | grep '@' | grep -i 'containerd') || true
+      if [ -z "''${BAD:-}" ]; then
+        echo "CONTAINERD_VM_POD_NO_ABSTRACT_SOCK_PASS: no abstract socket owned by containerd or a shim"
+      else
+        echo "CONTAINERD_VM_POD_NO_ABSTRACT_SOCK_FAIL: containerd owns abstract sockets:"
+        echo "$BAD"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 10. Guest-side control: root can connect to the daemon socket (the
+      #     tooling and the socket are live).
+      RC=0
+      socat -u OPEN:/dev/null UNIX-CONNECT:/run/containerd/containerd.sock >/dev/null 2>/tmp/v6-socat-root.err || RC=$?
+      if [ $RC -eq 0 ]; then
+        echo "CONTAINERD_VM_ROOT_CONNECT_PASS: root connect to daemon socket ok (control)"
+      else
+        echo "CONTAINERD_VM_ROOT_CONNECT_FAIL: rc=$RC"
+        cat /tmp/v6-socat-root.err || true
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 11. Guest-side perms: nobody (uid 65534) cannot connect to the
+      #     daemon socket (0660 root:root).
+      RC=0
+      runuser -u nobody -- socat -u OPEN:/dev/null UNIX-CONNECT:/run/containerd/containerd.sock >/dev/null 2>/tmp/v6-socat-nobody.err || RC=$?
+      if [ $RC -ne 0 ]; then
+        echo "CONTAINERD_VM_NOBODY_DAEMON_SOCK_PASS: nobody connect refused (mode 0660 root:root)"
+      else
+        echo "CONTAINERD_VM_NOBODY_DAEMON_SOCK_FAIL: nobody connected!"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 12. Shim sockets: hash-named under /run/containerd/s (the 0700
+      #     dir T5.1's NewSocket creates), each 0600 root:root.
+      SSHIMDIR=$(stat -c %a /run/containerd/s 2>/dev/null) || SSHIMDIR=missing
+      SHIMSOCKS=$(find /run/containerd/s -maxdepth 1 -type s 2>/dev/null | sort) || true
+      echo "--- shim socket dir /run/containerd/s mode: $SSHIMDIR ---"
+      echo "--- shim sockets begin ---"
+      echo "$SHIMSOCKS"
+      echo "--- shim sockets end ---"
+      SHIM_OK=1
+      if [ -z "''${SHIMSOCKS:-}" ] || [ "$SSHIMDIR" != "700" ]; then
+        SHIM_OK=0
+      else
+        for s in $SHIMSOCKS; do
+          m=$(stat -c %a "$s")
+          o=$(stat -c %u:%g "$s")
+          if [ "$m" != "600" ] || [ "$o" != "0:0" ]; then
+            echo "unexpected shim socket mode/owner: $s $m $o"
+            SHIM_OK=0
+          fi
+        done
+      fi
+      if [ $SHIM_OK -eq 1 ]; then
+        echo "CONTAINERD_VM_SHIM_SOCKET_MODE_PASS: shim sockets present, all 0600 root:root, dir 0700"
+      else
+        echo "CONTAINERD_VM_SHIM_SOCKET_MODE_FAIL: missing or wrong mode/owner"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 13. Guest-side perms: nobody cannot connect to a shim socket either.
+      FIRSTSOCK=$(echo "''${SHIMSOCKS:-}" | head -1)
+      RC=1
+      if [ -n "$FIRSTSOCK" ]; then
+        RC=0
+        runuser -u nobody -- socat -u OPEN:/dev/null UNIX-CONNECT:"$FIRSTSOCK" >/dev/null 2>/tmp/v6-socat-shim.err || RC=$?
+      fi
+      if [ $RC -ne 0 ]; then
+        echo "CONTAINERD_VM_NOBODY_SHIM_SOCK_PASS: nobody connect to shim socket refused (0600)"
+      else
+        echo "CONTAINERD_VM_NOBODY_SHIM_SOCK_FAIL: nobody connected!"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # 14. Bundle dirs (T5.3): the OCI bundles (dirs holding config.json)
+      #     are 0700. NB: /run/containerd/runc/<ns>/<id> also exists per task
+      #     — runc's own runtime state, mode 0711, runc-internal and NOT a
+      #     containerd bundle; it is excluded by the config.json marker.
+      BUNDLE_OK=1
+      for id in "$SB" "$CT"; do
+        found=0
+        while IFS= read -r d; do
+          [ -n "$d" ] || continue
+          if [ -f "$d/config.json" ]; then
+            found=1
+            m=$(stat -c %a "$d")
+            if [ "$m" != "700" ]; then
+              echo "unexpected bundle mode $m: $d"
+              BUNDLE_OK=0
+            else
+              echo "bundle dir 0700: $d"
+            fi
+          fi
+        done < <(find /run/containerd -type d -name "$id" 2>/dev/null)
+        if [ $found -ne 1 ]; then
+          echo "missing bundle dir (config.json) for $id"
+          BUNDLE_OK=0
+        fi
+      done
+      if [ $BUNDLE_OK -eq 1 ]; then
+        echo "CONTAINERD_VM_BUNDLE_MODE_PASS: sandbox and container bundle dirs 0700"
+      else
+        echo "CONTAINERD_VM_BUNDLE_MODE_FAIL"
+        FAILURES=$((FAILURES+1))
+      fi
+
+      # Cleanup (best effort).
+      cri runtime.v1.RuntimeService/StopContainer "{\"containerId\":\"$CT\",\"timeout\":10}" >/dev/null 2>&1 || true
+      cri runtime.v1.RuntimeService/RemoveContainer "{\"containerId\":\"$CT\"}" >/dev/null 2>&1 || true
+      cri runtime.v1.RuntimeService/StopPodSandbox "{\"podSandboxId\":\"$SB\"}" >/dev/null 2>&1 || true
+      cri runtime.v1.RuntimeService/RemovePodSandbox "{\"podSandboxId\":\"$SB\"}" >/dev/null 2>&1 || true
+
+      if [ "$FAILURES" -eq 0 ]; then
+        echo "OVERALL: PASS"
+      else
+        echo "OVERALL: FAIL ($FAILURES checks)"
+        journalctl -u containerd --no-pager | tail -n 40 || true
+      fi
+      sleep 2
+      systemctl poweroff
+    '';
+  };
+
   selfTest =
     if isBaseline then baselineSelfTest
     else if isUnpackError then unpackErrorSelfTest
     else if isErofsMaxSize then erofsMaxSizeSelfTest
+    else if isCri then criSelfTest
     else throw "mkVm: no self-test for sink ${sink}";
 in
 (nixpkgs.lib.nixosSystem {

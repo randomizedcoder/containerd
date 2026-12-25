@@ -329,7 +329,7 @@ never run). PoC harnesses with weaponizable payloads stay local/untracked per pl
 | V-3 | SR-1-002 deep-dive: daemon PoC (unpack error propagation to pull client) | SR-1-002 | Open hardening finding; confirm host-path disclosure end-to-end | High | **Done** (14.4) — PoC-against-daemon done; disclosure confirmed |
 | V-4 | T9.2 empirical baseline: socket/state-dir/debug/metrics perms on a running daemon | T9.2 | Code-verified only; confirm runtime behavior | Medium | **Done** (14.3) — all checks pass |
 | V-5 | T7 streaming soak: concurrent exec/attach with goroutine dumps, diff for leaks | T7.1 | Static lifecycle audit only | Medium | Queued |
-| V-6 | T5 socket reachability: hostNetwork pod reaching daemon socket / shim sockets | T5.1 | Code-verified only | Medium | Queued |
+| V-6 | T5 socket reachability: hostNetwork pod reaching daemon socket / shim sockets | T5.1 | Code-verified only | Medium | **Done** (14.6) — all checks pass on a live daemon |
 | V-7 | T6 metadata-bomb PoC: oversized labels rejected end-to-end | T6.5 | Code-verified only | Low | Queued |
 | V-8 | T1 crafted-image pull suite: symlink/parent-dir/deep-path cases end-to-end | T1 | Static audit only | Medium | Queued |
 | V-9 | T4 mock-registry harness: redirects, foreign URLs, netpolicy enforcement at runtime | T4 | Static audit only | Low | Queued |
@@ -463,6 +463,50 @@ Operational notes: `ctr snapshot ls` prints kind names capitalized (`Committed`)
 parentless rows collapse to two fields (awk), the self-test needs `gawk` in
 runtimeInputs, and ctr exposes snapshot labels read-only via `ctr snapshot label <key>`
 (no args = Stat + print) — that is the read-back path the flavor uses.
+
+### 14.6 V-6: T5 socket reachability — PASS (CVE-2020-15257 posture on a live daemon)
+
+`nix run .#test-cri-socket-reachability-vm`. First CRI flavor. The guest runs the CRI
+plugin with documented defaults; a crafted OCI pause image named `registry.k8s.io/pause:3.10.2`
+(static busybox + the pause loop — the podsandbox controller builds the sandbox process from
+the image entrypoint) is imported into the `k8s.io` namespace, so `ensurePauseImageExists`
+LocalResolve hits and nothing is ever pulled (the guest has no network; the CRI event
+monitor picks the imported image up into its store). CRI is driven with grpcurl + the
+vendored `k8s.io/cri-api` `api.proto` (self-contained, no server reflection; the flake's
+nixpkgs pin no longer ships crictl). The sandbox runs with host network
+(`linux.securityContext.namespaceOptions.network = NODE` in this cri-api version), the
+exact CVE-2020-15257 attack precondition. All 18 checks pass:
+
+| Vantage point | Check | Result |
+| :-- | :-- | :-- |
+| CRI plumbing | plugin up by default (Version over the daemon socket), pause LocalResolve, runp, SANDBOX_READY, container create/start/RUNNING, ExecSync roundtrip | PASS |
+| pod (root, hostNetwork) | `/run/containerd` absent in the pod mount namespace | PASS |
+| pod (root, hostNetwork) | `/proc/net/unix` LISTS the daemon socket — the netns really is shared (positive control) | PASS |
+| pod (root, hostNetwork) | no abstract socket owned by containerd or a shim (`ss -x -a -p` owners; the guest's own systemd varlink/dbus sockets are abstract but unrelated) | PASS |
+| guest root | connect to the daemon socket works (control for the tooling) | PASS |
+| guest nobody | daemon socket (0660 root:root) connect refused | PASS |
+| guest | shim sockets `/run/containerd/s/<sha256-hex>`: dir 0700, each 0600 root:root | PASS |
+| guest nobody | shim socket connect refused | PASS |
+| guest | OCI bundle dirs (the `config.json` dirs under `…runtime.v2.task/k8s.io/<id>`) 0700 | PASS |
+
+**Confirmed empirically (was code-verified only):** with the network namespace shared — the
+CVE-2020-15257 attack precondition — the daemon's and shims' sockets are still unreachable
+from the pod. Every containerd socket is path-based and the paths do not exist in the pod's
+mount namespace; additionally the modes (0660 daemon, 0600 shims, 0700 dirs) block non-root
+connects even if a path were reachable via hostPath. No T5 record changes. Two nuances
+recorded:
+
+- `/run/containerd/s` (the shim socket dir) is 0700 — that is what T5.1's `NewSocket`
+  `MkdirAll(…, 0700)` produces; `/run/containerd` itself is 0711 (V-4).
+- `/run/containerd/runc/<ns>/<id>` (runc's own per-container state, NOT a containerd
+  bundle) is 0711 — runc-internal. The containerd bundle dirs next to it (the ones holding
+  `config.json`) are 0700 per T5.3; the flavor distinguishes them by that marker.
+
+Operational notes: protojson omits zero values (SANDBOX_READY, CONTAINER_RUNNING, exitCode 0)
+— the grpcurl driver passes `-emit-defaults`; `hostNetwork` is expressed as
+`namespaceOptions.network = NODE` in this cri-api; the sandbox hostname must be empty for
+NODE network (runc refuses to set a hostname without a private UTS namespace). Serial-log
+evidence in the disposable VM; not retained.
 
 ## 15. Summary report (plan deliverable D3)
 

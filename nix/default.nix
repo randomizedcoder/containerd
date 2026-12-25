@@ -54,12 +54,14 @@ in
     vm-baseline = microvms.vms.baseline;
     vm-unpack-error = microvms.vms.unpack-error;
     vm-erofs-max-size = microvms.vms.erofs-max-size;
+    vm-cri-socket-reachability = microvms.vms.cri-socket-reachability;
   };
 
   apps = {
     test-baseline-vm = microvms.apps.test-baseline-vm;
     test-unpack-error-vm = microvms.apps.test-unpack-error-vm;
     test-erofs-max-size-vm = microvms.apps.test-erofs-max-size-vm;
+    test-cri-socket-reachability-vm = microvms.apps.test-cri-socket-reachability-vm;
   };
 
   devShells.review = pkgs.mkShell {

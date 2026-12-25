@@ -14,6 +14,12 @@
 #   erofs-max-size V-2 SR-1-001 erofs block-mode max-size label
 #                     (expectStripped = false on the review HEAD; flip to
 #                     true on the fix branch)
+#   cri-socket-reachability V-6 T5.1 socket reachability / CVE-2020-15257
+#                     posture: guest root (control), guest nobody (perms),
+#                     hostNetwork pod (mount-ns isolation). Also the CRI
+#                     foundation for the later flavors (V-5/V-10). CRI is
+#                     driven with grpcurl + the vendored api.proto; the
+#                     pause fixture stands in for the pinned sandbox image.
 #
 {
   pkgs,
@@ -34,6 +40,11 @@ let
   craftedErofsMaxSize = import ../crafted/erofs-max-size-image.nix {
     inherit pkgs lib;
   };
+  craftedPause = import ../crafted/pause-image.nix {
+    inherit pkgs lib;
+  };
+  # The vendored CRI api.proto (self-contained, no imports) for grpcurl.
+  criApiProto = ../../vendor/k8s.io/cri-api/pkg/apis/runtime/v1/api.proto;
 
   mkVm =
     args:
@@ -143,23 +154,65 @@ let
     ];
     failPattern = "CONTAINERD_VM_.*_FAIL";
   };
+
+  #
+  # cri-socket-reachability (V-6, T5.1)
+  #
+  # The full battery: CRI up by default, pause fixture LocalResolve (no
+  # network), hostNetwork sandbox + workload container, ExecSync probes,
+  # socket modes/owners, non-root reachability, bundle-dir modes.
+  #
+  criSocketReachabilityVm = mkVm {
+    sink = "cri";
+    hostname = "containerd-cri-socket";
+    craftedPauseImage = craftedPause;
+    inherit criApiProto;
+  };
+  criSocketReachabilityCheck = mkVmCheck {
+    name = "cri-socket-reachability";
+    vm = criSocketReachabilityVm;
+    sentinels = [
+      "CONTAINERD_VM_DAEMON_UP_PASS"
+      "CONTAINERD_VM_CRI_UP_PASS"
+      "CONTAINERD_VM_PAUSE_IMPORTED_PASS"
+      "CONTAINERD_VM_CRI_SEES_IMAGE_PASS"
+      "CONTAINERD_VM_RUNP_PASS"
+      "CONTAINERD_VM_SANDBOX_READY_PASS"
+      "CONTAINERD_VM_CONTAINER_CREATED_PASS"
+      "CONTAINERD_VM_CONTAINER_STARTED_PASS"
+      "CONTAINERD_VM_CONTAINER_RUNNING_PASS"
+      "CONTAINERD_VM_EXEC_ROUNDTRIP_PASS"
+      "CONTAINERD_VM_POD_NO_STATE_DIR_PASS"
+      "CONTAINERD_VM_POD_SOCK_VISIBLE_PASS"
+      "CONTAINERD_VM_POD_NO_ABSTRACT_SOCK_PASS"
+      "CONTAINERD_VM_ROOT_CONNECT_PASS"
+      "CONTAINERD_VM_NOBODY_DAEMON_SOCK_PASS"
+      "CONTAINERD_VM_SHIM_SOCKET_MODE_PASS"
+      "CONTAINERD_VM_NOBODY_SHIM_SOCK_PASS"
+      "CONTAINERD_VM_BUNDLE_MODE_PASS"
+    ];
+    failPattern = "CONTAINERD_VM_.*_FAIL";
+  };
 in
 {
   vms = {
     baseline = baselineVm;
     unpack-error = unpackErrorVm;
     erofs-max-size = erofsMaxSizeVm;
+    cri-socket-reachability = criSocketReachabilityVm;
   };
 
   apps = {
     test-baseline-vm = baselineCheck.app;
     test-unpack-error-vm = unpackErrorCheck.app;
     test-erofs-max-size-vm = erofsMaxSizeCheck.app;
+    test-cri-socket-reachability-vm = criSocketReachabilityCheck.app;
   };
 
   checks = {
     vm-baseline = baselineCheck.check;
     vm-unpack-error = unpackErrorCheck.check;
     vm-erofs-max-size = erofsMaxSizeCheck.check;
+    vm-cri-socket-reachability = criSocketReachabilityCheck.check;
   };
 }
