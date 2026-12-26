@@ -35,6 +35,10 @@ Pattern follows `~/Downloads/xtcp2`: thin `flake.nix`, all logic under `nix/`.
 | `k8s-erofs-size` | V-2 follow-up | The same tenant Pod path with erofs block mode and opt-in local CRI pull creates a 64 MiB logical writable image on the review tree; PR #2 uses the 16 MiB default. No disk exhaustion is asserted |
 | `k8s-erofs-bounded` | V-2 bounded-storage follow-up | Mounts a disposable 48 MiB volume at `/var/lib/containerd`, pulls a tiny image whose descriptor requests a 1 GiB writable image, and checks an unrelated Pod before and after. Records actual allocated bytes and free space; the observed 1 GiB logical image did not deny the second Pod |
 | `k8s-erofs-dense` | V-2 dense-layer follow-up | Uses a cached, deterministic 100 MiB non-sparse layer and a 256 MiB containerd volume. The review tree reaches outer-filesystem allocation errors; PR #2 stops extraction inside the configured 16 MiB writable image. The later unrelated Pod succeeds on both branches |
+| `k8s-erofs-concurrent` | V-2 availability follow-up | Repeats the dense crafted pull through six Pod submissions while three unrelated Pods pull a separate image. Samples free space on the 256 MiB containerd volume. The review tree briefly sampled zero available bytes, but all three unrelated Pods started in both branch tests |
+| `k8s-erofs-burst` | V-2 isolated load follow-up | Submits ten distinct 100 MiB crafted images and ten unrelated Pods together, without a later request stream, on a separate 2 GiB containerd volume |
+| `k8s-erofs-window` | V-2 pressure-window follow-up | Starts ten distinct crafted-image Pods, paces 350 more requests, and launches ten unrelated Pods after request 250; records available bytes at that moment and the later Pod outcomes |
+| `k8s-erofs-flood` | V-2 load follow-up | Serves ten distinct 100 MiB layer digests, submits ten crafted and ten unrelated Pods together, then creates 1,000 further crafted-image Pods at 100 ms intervals. Samples a separate 2 GiB containerd volume and records victim outcomes on both branches |
 | `cri-socket-reachability` | V-6 | T5.1 / CVE-2020-15257 posture on a live daemon: guest root (control), guest nobody (0660/0600 perms), and a hostNetwork pod (path-based sockets invisible in the pod mount ns, no abstract socket owned by containerd, bundle dirs 0700) |
 | `metadata-bomb` | V-7 | T6.5 untrusted labels capped at 4096 B end-to-end: the V-2 snapshot-label vector (oversized `containerd.io/snapshot/*` annotation) rejected at import with the cap message, the under-cap control stored intact on the committed snapshot, and the images store rejecting oversized labels over the daemon API (grpcurl + the vendored `images.proto`) |
 | `pull-escape` | V-8 | T1.1 crafted-layer extraction suite: through-symlink writes with absolute targets (CVE-2025-47290 pattern, one naming the daemon state dir), a 6-level dot-dot entry name, an absolute entry name, deep nesting — sanitized in-root (import completes, every marker inside the snapshot), host sentinels clean |
@@ -52,6 +56,10 @@ $ nix run path:.#test-k8s-unpack-error-vm -- /tmp/k8s-unpack-error
 $ nix run path:.#test-k8s-erofs-size-vm -- /tmp/k8s-erofs-size
 $ nix run path:.#test-k8s-erofs-bounded-vm -- /tmp/k8s-erofs-bounded
 $ nix run path:.#test-k8s-erofs-dense-vm -- /tmp/k8s-erofs-dense
+$ nix run path:.#test-k8s-erofs-concurrent-vm -- /tmp/k8s-erofs-concurrent
+$ nix run path:.#test-k8s-erofs-burst-vm -- /tmp/k8s-erofs-burst
+$ nix run path:.#test-k8s-erofs-window-vm -- /tmp/k8s-erofs-window
+$ nix run path:.#test-k8s-erofs-flood-vm -- /tmp/k8s-erofs-flood
 ```
 
 The Kubernetes guests run one API server, kubelet, and the daemon built from
@@ -72,6 +80,48 @@ and fix branches. The bounded 256 MiB volume is large enough for the layer
 download but reported outer-filesystem allocation errors during unpack on the review tree. A
 successful later unrelated Pod means this test did not show sustained node
 denial of service.
+The concurrent flavor tests the proposed cross-Pod availability impact with
+parallel kubelet pulls. It submits six crafted Pods and three unrelated Pods
+using a separate loopback registry, then records their Events and the minimum
+free space measured during the pulls. In the measured review run, free space
+briefly reached zero and all three unrelated Pods started. The fix run kept at
+least 76,877,824 bytes available and all three unrelated Pods started. These
+results do not show a complete startup denial of service under this load.
+The flood flavor uses ten genuinely different layer digests for the first ten
+attack Pods. The subsequent 1,000 Pod requests rotate those ten images; a new
+Pod or tag alone does not imply a new layer unpack because containerd can reuse
+content and snapshots. The test reports API submissions, unrelated Pod phases
+and Events, the minimum free space, and content/snapshot usage. Its 2 GiB
+containerd volume keeps ten 100 MiB content blobs from exhausting storage by
+themselves; compare the review and fix runs before attributing any availability
+effect to the image label.
+The burst flavor uses the same initial twenty Pods and stops before the
+1,000-request stream, isolating the first overlap between distinct image
+unpacks and unrelated starts.
+The window flavor delays the unrelated Pods until 250 paced attack requests
+have been submitted, to test starts during sustained pressure. The flood flavor
+creates all 1,020 Pods; it is a stress test, and later exhaustion can come from
+ordinary Pod and image storage even after the label is stripped.
+
+Measured on 2026-12-25: the burst test started all ten unrelated Pods on both
+trees, but the review tree briefly reached zero free bytes while PR #2 stayed
+above 784,986,112 bytes. In the 1,000-request run, five initial unrelated Pods
+failed on the review tree with containerd-root `ENOSPC` Events, while all ten
+succeeded with PR #2. Its original `/24` CNI pool exhausted later in the run;
+those later outcomes are not a clean label comparison. The corrected `/16` window
+test accepted all 370 requests on each tree. At request 250 the review tree had
+32,059,392 bytes free and all ten delayed unrelated Pods were evicted with
+`DiskPressure`; PR #2 had 735,735,808 bytes free and all ten completed. The
+fixed tree still briefly reached zero free bytes later, and a separate post-load
+control failed. The comparison shows that PR #2 delays disk pressure under this
+load; it does not establish a distinct exploit or a general disk-quota guarantee.
+
+Evidence directories: `/tmp/containerd-erofs-burst-{review,fixed}-v1`,
+`/tmp/containerd-erofs-flood-{review,fixed}-v1`,
+`/tmp/containerd-erofs-window-review-v2`, and
+`/tmp/containerd-erofs-window-fixed-debug`. The last run included initrd unit
+console logging to diagnose two fixed-VM boot failures before containerd started;
+the containerd source and Pod workload were unchanged.
 
 ```console
 $ nix build .#containerd                        # daemon from this tree
@@ -115,6 +165,10 @@ $ nix run path:/tmp/fix-sr1001#test-erofs-cri-local-max-size-vm-fixed -- <eviden
 $ nix run path:/tmp/fix-sr1001#test-k8s-erofs-size-vm-fixed -- <evidence-dir>
 $ nix run path:/tmp/fix-sr1001#test-k8s-erofs-bounded-vm-fixed -- <evidence-dir>
 $ nix run path:/tmp/fix-sr1001#test-k8s-erofs-dense-vm-fixed -- <evidence-dir>
+$ nix run path:/tmp/fix-sr1001#test-k8s-erofs-concurrent-vm-fixed -- <evidence-dir>
+$ nix run path:/tmp/fix-sr1001#test-k8s-erofs-burst-vm-fixed -- <evidence-dir>
+$ nix run path:/tmp/fix-sr1001#test-k8s-erofs-window-vm-fixed -- <evidence-dir>
+$ nix run path:/tmp/fix-sr1001#test-k8s-erofs-flood-vm-fixed -- <evidence-dir>
 ```
 
 Both fix branches are verified this way: the SR-1-001 branch strips the

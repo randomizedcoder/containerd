@@ -103,6 +103,10 @@
           test-k8s-erofs-size-vm-fixed = aggregatorFixed.apps.test-k8s-erofs-size-vm;
           test-k8s-erofs-bounded-vm-fixed = aggregatorFixed.apps.test-k8s-erofs-bounded-vm;
           test-k8s-erofs-dense-vm-fixed = aggregatorFixed.apps.test-k8s-erofs-dense-vm;
+          test-k8s-erofs-concurrent-vm-fixed = aggregatorFixed.apps.test-k8s-erofs-concurrent-vm;
+          test-k8s-erofs-burst-vm-fixed = aggregatorFixed.apps.test-k8s-erofs-burst-vm;
+          test-k8s-erofs-window-vm-fixed = aggregatorFixed.apps.test-k8s-erofs-window-vm;
+          test-k8s-erofs-flood-vm-fixed = aggregatorFixed.apps.test-k8s-erofs-flood-vm;
           test-erofs-max-size-vm-fixed = aggregatorFixed.apps.test-erofs-max-size-vm;
           test-erofs-cri-max-size-vm-fixed = aggregatorFixed.apps.test-erofs-cri-max-size-vm;
           test-erofs-cri-local-max-size-vm-fixed = aggregatorFixed.apps.test-erofs-cri-local-max-size-vm;

@@ -18,6 +18,10 @@
   boundedStore ? false,
   boundedDiskMiB ? 48,
   densePayload ? false,
+  concurrentPressure ? false,
+  floodPressure ? false,
+  floodCount ? 1000,
+  victimAt ? -1,
 }:
 let
   isError = caseName == "unpack-error";
@@ -58,6 +62,7 @@ let
       coreutils
       curl
       findutils
+      gawk
       gnugrep
       jq
       kubectl
@@ -115,7 +120,7 @@ let
         exit 1
       fi
 
-      python3 ${../microvms/registry-from-oci.py} ${lib.escapeShellArg image} ${repository} &
+      python3 ${../microvms/registry-from-oci.py} ${lib.escapeShellArg image} ${repository} ${lib.optionalString floodPressure "5000 10"} &
       registry_pid=$!
       registry=0
       for _ in $(seq 1 30); do
@@ -131,6 +136,25 @@ let
         echo "CONTAINERD_VM_REGISTRY_FAIL: loopback registry unavailable"
         failures=$((failures+1))
       fi
+
+      ${lib.optionalString (concurrentPressure || floodPressure) ''
+        python3 ${../microvms/registry-from-oci.py} ${lib.escapeShellArg pauseImage} victim 5001 &
+        victim_registry_pid=$!
+        victim_registry=0
+        for _ in $(seq 1 30); do
+          if curl -fsS http://127.0.0.1:5001/v2/ >/dev/null 2>&1; then
+            victim_registry=1
+            break
+          fi
+          sleep 1
+        done
+        if [ "$victim_registry" -eq 1 ]; then
+          echo "CONTAINERD_VM_VICTIM_REGISTRY_PASS: independent victim image registry ready"
+        else
+          echo "CONTAINERD_VM_VICTIM_REGISTRY_FAIL: victim image registry unavailable"
+          failures=$((failures+1))
+        fi
+      ''}
 
       {
         admin create namespace sr-review
@@ -165,6 +189,14 @@ let
 
         make_victim() {
           victim_name=$1
+          victim_image="registry.k8s.io/pause:3.10.2"
+          victim_policy=Never
+          ${lib.optionalString (concurrentPressure || floodPressure) ''
+            if [ "$victim_name" = victim-after ]; then
+              victim_image="127.0.0.1:5001/victim:latest"
+              victim_policy=Always
+            fi
+          ''}
           cat >"/tmp/$victim_name.json" <<POD
         {
           "apiVersion": "v1",
@@ -178,8 +210,8 @@ let
             "restartPolicy": "Never",
             "containers": [{
               "name": "victim",
-              "image": "registry.k8s.io/pause:3.10.2",
-              "imagePullPolicy": "Never",
+              "image": "$victim_image",
+              "imagePullPolicy": "$victim_policy",
               "command": ["/bin/true"]
             }]
           }
@@ -210,6 +242,7 @@ let
         fi
       ''}
 
+      ${lib.optionalString (!floodPressure) ''
       ${lib.optionalString (!isError) ''
         find /var/lib/containerd/io.containerd.snapshotter.v1.erofs/snapshots \
           -name rwlayer.img -type f -print | sort >/tmp/rwlayer-before.txt
@@ -362,6 +395,83 @@ let
         fi
       ''}
 
+      ${lib.optionalString concurrentPressure ''
+        # Distinct tags force CRI pull requests while keeping the layer bytes
+        # identical. A separate registry serves the unrelated victim image.
+        touch /tmp/sample-containerd-space
+        (
+          while [ -e /tmp/sample-containerd-space ]; do
+            printf '%s ' "$(date +%s%3N)"
+            df -B1 --output=avail /var/lib/containerd | tail -n 1
+            sleep 0.1
+          done
+        ) >/tmp/containerd-space-samples.log &
+        sampler_pid=$!
+        attack_created=0
+        victim_created=0
+        for attempt in $(seq 1 6); do
+          jq --arg name "sr1001-attempt-$attempt" \
+             --arg img "127.0.0.1:5000/sr1001:attempt-$attempt" \
+             '.metadata.name=$name | .spec.containers[0].image=$img' \
+             /tmp/probe-pod.json >"/tmp/attack-$attempt.json"
+          if tenant create -f "/tmp/attack-$attempt.json" >/tmp/concurrent-create.log 2>&1; then
+            attack_created=$((attack_created+1))
+          else
+            cat /tmp/concurrent-create.log
+          fi
+          if [ $((attempt % 2)) -eq 1 ]; then
+            victim_number=$(((attempt+1)/2))
+            jq --arg name "victim-concurrent-$victim_number" \
+               '.metadata.name=$name | .spec.containers[0].image="127.0.0.1:5001/victim:latest" | .spec.containers[0].imagePullPolicy="Always"' \
+               /tmp/victim-before.json >"/tmp/victim-concurrent-$victim_number.json"
+            if tenant create -f "/tmp/victim-concurrent-$victim_number.json" >/tmp/concurrent-victim-create.log 2>&1; then
+              victim_created=$((victim_created+1))
+            else
+              cat /tmp/concurrent-victim-create.log
+            fi
+          fi
+          sleep 0.4
+        done
+        echo "concurrent attack Pods submitted=$attack_created victim Pods submitted=$victim_created"
+        for _ in $(seq 1 30); do
+          terminal=$(tenant get pods -o json 2>/dev/null | jq '[.items[] | select(.metadata.name | startswith("victim-concurrent-")) | select(.status.phase == "Succeeded" or .status.phase == "Failed")] | length')
+          if [ "$terminal" -eq 3 ]; then
+            break
+          fi
+          sleep 2
+        done
+        rm /tmp/sample-containerd-space
+        wait "$sampler_pid" || true
+        echo "--- concurrent victim Pod phases ---"
+        tenant get pods -o json | jq -r '.items[] | select(.metadata.name | startswith("victim-concurrent-")) | [.metadata.name, .status.phase, (.status.containerStatuses[0].state.waiting.reason // "")] | @tsv'
+        echo "--- concurrent victim Events ---"
+        tenant get events -o json | jq -r '.items[] | select(.involvedObject.name | startswith("victim-concurrent-")) | [.lastTimestamp, .involvedObject.name, .reason, .message] | @tsv'
+        echo "--- containerd free-space sample range ---"
+        awk 'NR==1 {min=$2; max=$2} $2<min {min=$2} $2>max {max=$2} END {print "samples=" NR, "min_available_bytes=" min, "max_available_bytes=" max}' /tmp/containerd-space-samples.log
+        if [ "$attack_created" -eq 6 ] && [ "$victim_created" -eq 3 ] &&
+           [ -s /tmp/containerd-space-samples.log ]; then
+          echo "CONTAINERD_VM_CONCURRENT_EVIDENCE_PASS: attack and victim Pods submitted with disk samples"
+        else
+          echo "CONTAINERD_VM_CONCURRENT_EVIDENCE_FAIL: incomplete concurrent probe"
+          failures=$((failures+1))
+        fi
+      ''}
+      ''}
+
+      ${lib.optionalString floodPressure ''
+        printf '%s' "$token" >/tmp/tenant-token
+        chmod 0600 /tmp/tenant-token
+        if python3 ${./erofs-flood.py} ${nodeIp} ${hostname} /tmp/tenant-token ${toString floodCount} ${toString victimAt}; then
+          echo "CONTAINERD_VM_FLOOD_RUN_PASS: flood script completed"
+        else
+          echo "CONTAINERD_VM_FLOOD_RUN_FAIL: flood script failed"
+          failures=$((failures+1))
+        fi
+        echo "--- EROFS writable images and content-store usage after flood ---"
+        find /var/lib/containerd/io.containerd.snapshotter.v1.erofs/snapshots -name rwlayer.img -type f | wc -l
+        du -sh /var/lib/containerd/io.containerd.content.v1.content /var/lib/containerd/io.containerd.snapshotter.v1.erofs 2>/dev/null || true
+      ''}
+
       ${lib.optionalString boundedStore ''
         echo "--- bounded containerd filesystem after attack ---"
         df -B1 /var/lib/containerd
@@ -379,6 +489,8 @@ let
           echo "CONTAINERD_VM_VICTIM_AFTER_OBSERVED_PASS: unrelated Pod succeeded"
         elif grep -qi 'no space left on device' /tmp/victim-after-events.txt; then
           echo "CONTAINERD_VM_VICTIM_AFTER_OBSERVED_PASS: unrelated Pod blocked by ENOSPC"
+        ${lib.optionalString floodPressure ''elif [ "$after_phase" = Pending ] || [ "$after_phase" = Failed ]; then
+          echo "CONTAINERD_VM_VICTIM_AFTER_OBSERVED_PASS: unrelated Pod outcome recorded as $after_phase"''}
         else
           echo "CONTAINERD_VM_VICTIM_AFTER_OBSERVED_FAIL: unrelated Pod neither succeeded nor reported ENOSPC"
           failures=$((failures+1))
@@ -386,6 +498,7 @@ let
       ''}
 
       kill "$registry_pid" 2>/dev/null || true
+      ${lib.optionalString (concurrentPressure || floodPressure) ''kill "$victim_registry_pid" 2>/dev/null || true''}
       if [ "$failures" -eq 0 ]; then
         echo "OVERALL: PASS"
       else
@@ -398,7 +511,7 @@ let
     '';
   };
 in
-assert lib.assertMsg (caseName == "unpack-error" || caseName == "erofs-size" || caseName == "erofs-bounded" || caseName == "erofs-dense") "unknown Kubernetes test case ${caseName}";
+assert lib.assertMsg (caseName == "unpack-error" || caseName == "erofs-size" || caseName == "erofs-bounded" || caseName == "erofs-dense" || caseName == "erofs-concurrent" || caseName == "erofs-burst" || caseName == "erofs-window" || caseName == "erofs-flood") "unknown Kubernetes test case ${caseName}";
 (nixpkgs.lib.nixosSystem {
   inherit pkgs;
   modules = [
@@ -462,7 +575,7 @@ assert lib.assertMsg (caseName == "unpack-error" || caseName == "erofs-size" || 
             ipMasq = false;
             ipam = {
               type = "host-local";
-              ranges = [ [ { subnet = "10.88.0.0/24"; } ] ];
+              ranges = [ [ { subnet = if floodPressure then "10.88.0.0/16" else "10.88.0.0/24"; } ] ];
               routes = [ { dst = "0.0.0.0/0"; } ];
             };
           } ];
@@ -471,6 +584,10 @@ assert lib.assertMsg (caseName == "unpack-error" || caseName == "erofs-size" || 
               "imagefs.available" = "1%";
               "nodefs.available" = "1%";
             };
+          } // lib.optionalAttrs (concurrentPressure || floodPressure) {
+            serializeImagePulls = false;
+          } // lib.optionalAttrs floodPressure {
+            maxPods = 2000;
           };
         };
       };
