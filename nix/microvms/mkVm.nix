@@ -21,10 +21,11 @@
 #                 descriptor carries containerd.io/snapshot/max-size and
 #                 asserts the label lands on the committed layer snapshot
 #                 (review HEAD) / is stripped (fix branch, expectStripped);
-#                 then demonstrates the consumption end (block-mode
-#                 writableSize -> X-containerd.mkfs.size -> the daemon-side
-#                 mkfs transform materializes rwlayer.img at the labeled
-#                 size) via the sanctioned label path. See expectStripped.
+#                 then checks that import leaves no writable image. A separate
+#                 explicit-label control tests the block-mode size consumer.
+#   erofs-cri-max-size V-2: CRI PullImage with the default transfer path uses
+#                 convert mode and leaves no writable image. The local-pull
+#                 variant materializes a sparse image at the annotated size.
 #   cri           V-6: socket reachability (T5.1 / CVE-2020-15257 posture).
 #                 Boots the CRI plugin, imports the pause fixture into
 #                 k8s.io (no network in the guest), then probes from three
@@ -125,16 +126,22 @@
   extraPath ? [ ],
   # Invert the SR-1-002 assertion for fix-branch verification.
   expectRedaction ? false,
+  # Exercise the default CRI PullImage path instead of ctr import.
+  unpackErrorCri ? false,
   # Invert the SR-1-001 assertion for fix-branch verification.
   expectStripped ? false,
+  # Force the legacy local CRI pull instead of the default transfer path.
+  erofsCriLocalPull ? false,
   # microvm.nix warns: QEMU hangs if memory is exactly 2048 MiB
   mem ? 4096,
   vcpu ? 2,
   hostname ? "containerd-review",
 }:
-assert lib.assertMsg (sink == "baseline" || sink == "unpack-error" || sink == "erofs-max-size" || sink == "cri" || sink == "metadata-bomb" || sink == "pull-escape" || sink == "mock-registry") "mkVm: unknown sink ${sink}";
+assert lib.assertMsg (sink == "baseline" || sink == "unpack-error" || sink == "erofs-max-size" || sink == "erofs-cri-max-size" || sink == "cri" || sink == "metadata-bomb" || sink == "pull-escape" || sink == "mock-registry") "mkVm: unknown sink ${sink}";
 assert lib.assertMsg (sink != "unpack-error" || craftedImage != null) "mkVm: unpack-error sink requires craftedImage";
+assert lib.assertMsg (sink != "unpack-error" || !unpackErrorCri || criApiProto != null) "mkVm: CRI unpack-error sink requires criApiProto";
 assert lib.assertMsg (sink != "erofs-max-size" || craftedErofsImage != null) "mkVm: erofs-max-size sink requires craftedErofsImage";
+assert lib.assertMsg (sink != "erofs-cri-max-size" || (craftedErofsImage != null && criApiProto != null)) "mkVm: erofs-cri-max-size sink requires image and CRI proto";
 assert lib.assertMsg (sink != "cri" || craftedPauseImage != null) "mkVm: cri sink requires craftedPauseImage";
 assert lib.assertMsg (sink != "cri" || criApiProto != null) "mkVm: cri sink requires criApiProto";
 assert lib.assertMsg (sink != "cri" || criChecks == "socket-reachability" || criChecks == "spec-diff" || criChecks == "stream-soak") "mkVm: unknown criChecks ${toString criChecks}";
@@ -149,6 +156,7 @@ let
   isBaseline = sink == "baseline";
   isUnpackError = sink == "unpack-error";
   isErofsMaxSize = sink == "erofs-max-size";
+  isErofsCriMaxSize = sink == "erofs-cri-max-size";
   isCri = sink == "cri";
   isMetadataBomb = sink == "metadata-bomb";
   isPullEscape = sink == "pull-escape";
@@ -159,17 +167,26 @@ let
   # assertions target exactly the default posture. erofs-max-size switches the
   # erofs snapshotter to block mode via default_size (> 0 enables it).
   containerdConfigText =
-    if isErofsMaxSize then ''
-      version = 2
+    if isErofsMaxSize || isErofsCriMaxSize then ''
+      version = 3
       root = "/var/lib/containerd"
       state = "/run/containerd"
 
       [grpc]
         address = "/run/containerd/containerd.sock"
 
+      [debug]
+        level = "debug"
+
       # Block mode: any positive default_size turns it on (16 MiB here).
       [plugins."io.containerd.snapshotter.v1.erofs"]
         default_size = "16MiB"
+    '' + lib.optionalString isErofsCriMaxSize ''
+
+      [plugins."io.containerd.cri.v1.images"]
+        snapshotter = "erofs"
+    '' + lib.optionalString (isErofsCriMaxSize && erofsCriLocalPull) ''
+        use_local_image_pull = true
     ''
     else if isCri then ''
       version = 2
@@ -332,7 +349,10 @@ let
     name = "containerd-review-unpack-error-self-test";
     runtimeInputs = with pkgs; [
       coreutils
+      curl
       gnugrep
+      grpcurl
+      python3
       containerdPackage
     ];
     text = ''
@@ -340,22 +360,34 @@ let
       FAILURES=0
       ${waitSocket}
 
-      echo "=== SR-1-002 unpack-error propagation (crafted image import) ==="
-      # ctr images import unpacks by default; the layer contains a name-collision
-      # pair (file where a directory is needed) the unpacker must reject with
-      # ENOTDIR. What we measure is the ERROR STRING the client receives.
-      # NB: writeShellApplication enables errexit; capture the failure without
-      # aborting (|| RC=$? pattern).
+      echo "=== SR-1-002 unpack-error propagation ==="
+      # The layer contains a name-collision pair that the unpacker must reject.
+      # Capture the error returned to the operational client.
       RC=0
-      OUT=$(ctr images import ${lib.escapeShellArg craftedImage} 2>&1) || RC=$?
-      echo "--- import output begin ---"
+      ${if unpackErrorCri then ''
+        cp ${lib.escapeShellArg criApiProto} /tmp/api.proto
+        python3 ${./registry-from-oci.py} ${lib.escapeShellArg craftedImage} sr1002 &
+        REG_PID=$!
+        attempt=0
+        while [ "$attempt" -lt 30 ]; do
+          curl -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1 && break
+          sleep 1
+          attempt=$((attempt+1))
+        done
+        OUT=$(grpcurl -plaintext -unix -emit-defaults -import-path /tmp -proto api.proto \
+          -d '{"image":{"image":"127.0.0.1:5000/sr1002:latest"}}' \
+          /run/containerd/containerd.sock runtime.v1.ImageService/PullImage 2>&1) || RC=$?
+      '' else ''
+        OUT=$(ctr images import ${lib.escapeShellArg craftedImage} 2>&1) || RC=$?
+      ''}
+      echo "--- client output begin ---"
       echo "$OUT"
-      echo "--- import output end ---"
+      echo "--- client output end ---"
 
       if [ $RC -ne 0 ]; then
-        echo "CONTAINERD_VM_IMPORT_REJECTED_PASS: import failed as expected (rc=$RC)"
+        echo "CONTAINERD_VM_IMPORT_REJECTED_PASS: unpack failed as expected (rc=$RC)"
       else
-        echo "CONTAINERD_VM_IMPORT_REJECTED_FAIL: import unexpectedly succeeded"
+        echo "CONTAINERD_VM_IMPORT_REJECTED_FAIL: unpack unexpectedly succeeded"
         FAILURES=$((FAILURES+1))
       fi
 
@@ -385,6 +417,9 @@ let
           fi
         ''
       }
+      ${lib.optionalString unpackErrorCri ''
+        kill "$REG_PID" 2>/dev/null || true
+      ''}
 
       if [ "$FAILURES" -eq 0 ]; then
         echo "OVERALL: PASS"
@@ -397,22 +432,10 @@ let
     '';
   };
 
-  # SR-1-001 (V-2): three observable halves, all daemon-side, all via ctr:
-  #   1. IMPORT_UNPACKS: the annotated manifest imports/unpacks cleanly on
-  #      the block-mode erofs snapshotter (the annotation alone is inert
-  #      during extraction — the exposure is the LABEL it leaves behind).
-  #   2. LABEL_FROM_IMAGE: `ctr snapshot label <chain>` (no args = Stat +
-  #      print) shows the committed layer snapshot carries the image-authored
-  #      containerd.io/snapshot/max-size label. Review HEAD: present (the
-  #      finding). Fix branch (expectStripped): absent.
-  #   3. The consumption chain, via the sanctioned label path: prepare an
-  #      active snapshot (default boundary: X-containerd.mkfs.size=16MiB from
-  #      config), label it (exactly what the inherited image label does on
-  #      every unpack-time active snapshot), then `ctr snapshot mounts` —
-  #      which calls the daemon's mount manager Activate — the mkfs transform
-  #      (core/mount/manager/mkfs.go) truncates + mkfs.ext4's rwlayer.img at
-  #      the labeled size. Unchanged by the fix: the sanctioned path must
-  #      keep working.
+  # SR-1-001 (V-2): ctr import verifies label inheritance and separately
+  # confirms that convert-mode unpack does not create a writable image.
+  # An explicit active-snapshot label then exercises the supported
+  # label -> mkfs.size path as a control; it is not image-only impact evidence.
   erofsMaxSizeSelfTest = pkgs.writeShellApplication {
     name = "containerd-review-erofs-max-size-self-test";
     runtimeInputs = with pkgs; [
@@ -478,15 +501,36 @@ let
           fi
         '' else ''
           # UNPATCHED-TREE MODE (review HEAD): the image annotation became a
-          # node snapshot label — SR-1-001 confirmed.
-          if echo "$LABELS" | grep -q "containerd.io/snapshot/max-size=999999999"; then
-            echo "CONTAINERD_VM_LABEL_FROM_IMAGE_PASS: image annotation inherited into snapshot label (SR-1-001 confirmed)"
+          # committed snapshot label — inheritance confirmed.
+          if echo "$LABELS" | grep -q "containerd.io/snapshot/max-size=67108864"; then
+            echo "CONTAINERD_VM_LABEL_FROM_IMAGE_PASS: image annotation inherited into snapshot label"
           else
             echo "CONTAINERD_VM_LABEL_FROM_IMAGE_FAIL: max-size label not found on committed snapshot"
             FAILURES=$((FAILURES+1))
           fi
         ''
       }
+
+      # Check what the image import itself created, before the explicit-label
+      # control below. A committed label alone cannot establish resource use.
+      IMPORT_IMAGES=$(find /var/lib/containerd/io.containerd.snapshotter.v1.erofs/snapshots -name rwlayer.img -type f -print)
+      if [ -n "$IMPORT_IMAGES" ]; then
+        echo "--- writable images immediately after import ---"
+        while IFS= read -r image; do
+          stat -c 'logical_bytes=%s path=%n' "$image"
+          du -B1 "$image"
+        done <<< "$IMPORT_IMAGES"
+      fi
+      journalctl -u containerd --no-pager -o cat > /tmp/v2-import-daemon.log
+      echo "--- differ and mkfs log immediately after import ---"
+      grep -E 'diff applied|transforming mkfs mount' /tmp/v2-import-daemon.log || true
+      if [ -z "$IMPORT_IMAGES" ] && ! grep -Fq 'transforming mkfs mount' /tmp/v2-import-daemon.log; then
+        echo "CONTAINERD_VM_IMAGE_ALONE_NO_MKFS_PASS: import left no writable image and invoked no mkfs transform"
+      else
+        echo "CONTAINERD_VM_IMAGE_ALONE_NO_MKFS_FAIL: import created a writable image or invoked mkfs"
+        FAILURES=$((FAILURES+1))
+      fi
+      df -B1 /var/lib/containerd
 
       # --- consumption chain (sanctioned label path; unchanged by the fix) ---
       # 3a. Default boundary: a freshly prepared active snapshot (no labels
@@ -500,10 +544,9 @@ let
         FAILURES=$((FAILURES+1))
       fi
 
-      # 3b. Set the label on the active snapshot — exactly what the inherited
-      #     image label does automatically on the unpack's active snapshots
-      #     — and materialize it through the daemon's mount manager.
-      ctr snapshot --snapshotter erofs label vk1 containerd.io/snapshot/max-size=999999999 >/dev/null
+      # 3b. Set an explicit label on the active snapshot and materialize it
+      #     through the daemon's mount manager. This is a control path.
+      ctr snapshot --snapshotter erofs label vk1 containerd.io/snapshot/max-size=83886080 >/dev/null
       RC_ACT=0
       ctr snapshot --snapshotter erofs mounts /tmp/vk1-target vk1 > /tmp/vk1-activate.log 2>&1 || RC_ACT=$?
       echo "--- activate output (rc=$RC_ACT) begin ---"
@@ -512,13 +555,13 @@ let
 
       # 3c. Ground truth: the mkfs transform truncated rwlayer.img to exactly
       #     the labeled size (sparse + lazy init, so little real disk use).
-      IMG=$(find /var/lib/containerd/io.containerd.snapshotter.v1.erofs/snapshots -name rwlayer.img -print 2>/dev/null | head -1)
+      IMG=$(find /var/lib/containerd/io.containerd.snapshotter.v1.erofs/snapshots -name rwlayer.img -size 83886080c -print 2>/dev/null | head -1)
       if [ -n "''${IMG:-}" ]; then
         SZ=$(stat -c %s "$IMG")
-        if [ "$SZ" = "999999999" ]; then
+        if [ "$SZ" = "83886080" ]; then
           echo "CONTAINERD_VM_MATERIALIZED_SIZE_PASS: rwlayer.img = $SZ bytes at the labeled size (mkfs transform ran)"
         else
-          echo "CONTAINERD_VM_MATERIALIZED_SIZE_FAIL: rwlayer.img = ''${SZ:-?} bytes, expected 999999999"
+          echo "CONTAINERD_VM_MATERIALIZED_SIZE_FAIL: rwlayer.img = ''${SZ:-?} bytes, expected 83886080"
           FAILURES=$((FAILURES+1))
         fi
       else
@@ -532,6 +575,91 @@ let
         echo "OVERALL: FAIL ($FAILURES checks)"
         journalctl -u containerd --no-pager | tail -n 30 || true
       fi
+      sleep 2
+      systemctl poweroff
+    '';
+  };
+
+  # Pull the annotated fixture through CRI into a fresh daemon. Compare the
+  # default transfer path with an explicitly configured local pull.
+  erofsCriMaxSizeSelfTest = pkgs.writeShellApplication {
+    name = "containerd-review-erofs-cri-max-size-self-test";
+    runtimeInputs = with pkgs; [ coreutils curl findutils gawk gnugrep grpcurl python3 containerdPackage ];
+    text = ''
+      set -u
+      FAILURES=0
+      ${waitSocket}
+      cp ${lib.escapeShellArg criApiProto} /tmp/api.proto
+      python3 ${./registry-from-oci.py} ${lib.escapeShellArg craftedErofsImage} &
+      REG_PID=$!
+      attempt=0
+      while [ "$attempt" -lt 30 ]; do
+        curl -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1 && break
+        sleep 1
+        attempt=$((attempt+1))
+      done
+      RC=0
+      OUT=$(grpcurl -plaintext -unix -emit-defaults -import-path /tmp -proto api.proto \
+        -d '{"image":{"image":"127.0.0.1:5000/sr1001:latest"}}' \
+        /run/containerd/containerd.sock runtime.v1.ImageService/PullImage 2>&1) || RC=$?
+      echo "--- CRI PullImage result (rc=$RC) ---"
+      echo "$OUT"
+      if [ "$RC" -eq 0 ]; then
+        echo "CONTAINERD_VM_CRI_PULL_PASS: annotated image pulled through CRI"
+      else
+        echo "CONTAINERD_VM_CRI_PULL_FAIL: annotated image pull failed"
+        FAILURES=$((FAILURES+1))
+      fi
+      LABELS=$(ctr -n k8s.io snapshot --snapshotter erofs ls | awk 'NR>1 && tolower($NF)=="committed" {print $1}' | head -1)
+      LABELS=$(ctr -n k8s.io snapshot --snapshotter erofs label "$LABELS" 2>&1) || true
+      echo "--- CRI committed snapshot labels ---"
+      echo "$LABELS"
+      ${if expectStripped then ''
+        if echo "$LABELS" | grep -q 'containerd.io/snapshot/max-size'; then
+          echo "CONTAINERD_VM_CRI_LABEL_FAIL: image label survived fix"
+          FAILURES=$((FAILURES+1))
+        else
+          echo "CONTAINERD_VM_CRI_LABEL_PASS: image label stripped"
+        fi
+      '' else ''
+        if echo "$LABELS" | grep -q 'containerd.io/snapshot/max-size=67108864'; then
+          echo "CONTAINERD_VM_CRI_LABEL_PASS: image label reached snapshot metadata"
+        else
+          echo "CONTAINERD_VM_CRI_LABEL_FAIL: image label did not reach snapshot metadata"
+          FAILURES=$((FAILURES+1))
+        fi
+      ''}
+      IMAGES=$(find /var/lib/containerd/io.containerd.snapshotter.v1.erofs/snapshots -name rwlayer.img -type f -print)
+      echo "--- CRI writable images ---"
+      if [ -n "$IMAGES" ]; then
+        while IFS= read -r image; do
+          stat -c 'logical_bytes=%s path=%n' "$image"
+          du -B1 "$image"
+        done <<< "$IMAGES"
+      fi
+      df -B1 /var/lib/containerd
+      journalctl -u containerd --no-pager -o cat > /tmp/v2-cri-daemon.log
+      echo "--- CRI pull differ and mkfs log ---"
+      grep -E 'diff applied|transforming mkfs mount' /tmp/v2-cri-daemon.log || true
+      ${if erofsCriLocalPull then ''
+        EXPECTED_SIZE=${if expectStripped then "16777216" else "67108864"}
+        if [ "$(echo "$IMAGES" | grep -c .)" -eq 1 ] &&
+           [ "$(stat -c %s "$IMAGES")" -eq "$EXPECTED_SIZE" ]; then
+          echo "CONTAINERD_VM_CRI_SIZE_PASS: local CRI pull created a $EXPECTED_SIZE-byte writable image"
+        else
+          echo "CONTAINERD_VM_CRI_SIZE_FAIL: expected one $EXPECTED_SIZE-byte writable image from local CRI pull"
+          FAILURES=$((FAILURES+1))
+        fi
+      '' else ''
+        if [ -z "$IMAGES" ] && grep -q 'mode=convert' /tmp/v2-cri-daemon.log; then
+          echo "CONTAINERD_VM_CRI_SIZE_PASS: default CRI transfer used convert mode and left no writable image"
+        else
+          echo "CONTAINERD_VM_CRI_SIZE_FAIL: default CRI transfer unexpectedly materialized a writable image"
+          FAILURES=$((FAILURES+1))
+        fi
+      ''}
+      kill "$REG_PID" 2>/dev/null || true
+      if [ "$FAILURES" -eq 0 ]; then echo "OVERALL: PASS"; else echo "OVERALL: FAIL ($FAILURES checks)"; fi
       sleep 2
       systemctl poweroff
     '';
@@ -2059,6 +2187,7 @@ let
     if isBaseline then baselineSelfTest
     else if isUnpackError then unpackErrorSelfTest
     else if isErofsMaxSize then erofsMaxSizeSelfTest
+    else if isErofsCriMaxSize then erofsCriMaxSizeSelfTest
     else if (isCri && criChecks == "spec-diff") then criSpecDiffSelfTest
     else if (isCri && criChecks == "stream-soak") then streamSoakSelfTest
     else if isMockRegistry then mockRegistrySelfTest
@@ -2106,12 +2235,12 @@ in
         configText = containerdConfigText;
         # erofs-max-size: the daemon-side mkfs transform (mount manager) runs
         # mkfs.ext4 for rwlayer.img; the erofs mount handler attaches loops.
-        extraPath = lib.optionals isErofsMaxSize (with pkgs; [ e2fsprogs ]);
+        extraPath = lib.optionals (isErofsMaxSize || isErofsCriMaxSize) (with pkgs; [ e2fsprogs ]);
       };
 
       # erofs-max-size: the erofs mount handler (plugins/mount/erofs) mounts
       # lower blobs daemon-side; loop for rwlayer.img attachment.
-      boot.kernelModules = lib.optionals isErofsMaxSize [ "loop" "erofs" ];
+      boot.kernelModules = lib.optionals (isErofsMaxSize || isErofsCriMaxSize) [ "loop" "erofs" ];
 
       # Self-test oneshot: starts after the daemon, prints sentinels to the
       # console (ttyS0), powers the guest off when done.

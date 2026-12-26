@@ -3,35 +3,39 @@
 #
 # An OCI-layout tarball whose single manifest layer descriptor carries
 #
-#   annotations: {"containerd.io/snapshot/max-size": "999999999"}
+#   annotations: {"containerd.io/snapshot/max-size": maxSizeBytes}
 #
 # The annotation is the SR-1-001 vector: FilterInheritedLabels keeps
 # containerd.io/snapshot/* layer-descriptor annotations, so on the unpatched
 # tree layerSnapshotLabels() hands it into the erofs snapshotter's Prepare,
-# where it lands on the committed layer snapshot as a label — and from there
-# into writableSize() -> "X-containerd.mkfs.size" for any label-bearing
-# active snapshot (block mode).
+# where it lands on the committed layer snapshot as a label. A local CRI
+# pull also uses it to size an unpack-time writable image in block mode.
 #
-# The layer itself is a harmless marker file, so the import/unpack succeeds
-# either way: what differs between the review HEAD and the fix branch is the
-# LABEL on the committed snapshot, not the extraction.
+# By default the layer contains a harmless marker file. The optional dense
+# payload tests physical storage pressure. The review tree retains the
+# annotation as a label; the fix branch strips that label.
 #
 # OCI layout (not docker-archive) is deliberate: the docker-save importer
 # rebuilds the manifest and would drop layer annotations; the OCI importer
 # stores the manifest blob verbatim, preserving them.
 #
 # Deterministic: fixed tar entries, fixed mtimes, canonical JSON, no network.
-# A disclosure-of-behavior marker, not a weaponizable artifact (the chosen
-# size is inert in-tree during unpack; the value is deliberately absurd).
+# The default 64 MiB value keeps the local-pull test bounded. The Kubernetes
+# bounded-storage flavor overrides it with 1 GiB without enlarging the layer.
+# The optional dense payload is generated from a fixed Python PRNG seed and
+# nonce. It is intentionally incompressible-looking, not secret or random at
+# runtime; Nix caches the resulting OCI tar by its derivation inputs.
 #
 {
   pkgs,
   lib,
+  maxSizeBytes ? 67108864,
+  densePayloadMiB ? 0,
 }:
-pkgs.runCommand "sr-1-001-erofs-max-size-oci.tar" { }
+pkgs.runCommand "sr-1-001-erofs-max-size-${toString densePayloadMiB}m-oci.tar" { }
   ''
     ${lib.getExe pkgs.python3} - <<'EOF'
-    import hashlib, io, json, tarfile
+    import hashlib, io, json, random, tarfile
 
     def sha(b: bytes) -> str:
         return hashlib.sha256(b).hexdigest()
@@ -39,12 +43,19 @@ pkgs.runCommand "sr-1-001-erofs-max-size-oci.tar" { }
     def canon(obj) -> bytes:
         return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
 
-    payload = b"SR-1-001 erofs block-mode max-size label marker\n"
+    if ${toString densePayloadMiB}:
+        seed = hashlib.sha256(b"SR-1-001 dense payload; seed=1; nonce=0").digest()
+        rng = random.Random(int.from_bytes(seed, "big"))
+        payload = rng.randbytes(${toString densePayloadMiB} * 1024 * 1024)
+        entry_name = "SR_1_001_DENSE"
+    else:
+        payload = b"SR-1-001 erofs block-mode max-size label marker\n"
+        entry_name = "SR_1_001_POC"
 
     # --- layer tar: one regular marker file ---
     layer_buf = io.BytesIO()
     with tarfile.open(fileobj=layer_buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
-        info = tarfile.TarInfo("SR_1_001_POC")
+        info = tarfile.TarInfo(entry_name)
         info.size = len(payload)
         info.mtime = 0
         info.mode = 0o644
@@ -78,7 +89,7 @@ pkgs.runCommand "sr-1-001-erofs-max-size-oci.tar" { }
                 "digest": "sha256:" + layer_d,
                 "size": len(layer),
                 "annotations": {
-                    "containerd.io/snapshot/max-size": "999999999",
+                    "containerd.io/snapshot/max-size": "${toString maxSizeBytes}",
                 },
             }
         ],

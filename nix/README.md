@@ -18,6 +18,7 @@ Pattern follows `~/Downloads/xtcp2`: thin `flake.nix`, all logic under `nix/`.
 | `nix/microvms/mkVm.nix` | Parameterized guest per flavor; self-test oneshot prints `CONTAINERD_VM_*` sentinels to the console |
 | `nix/microvms/mkVmCheck.nix` | Host runner: boot, capture serial.log, scrape sentinels, exit 0/1 |
 | `nix/microvms/default.nix` | Flavor exposure |
+| `nix/k8s/` | Single-node Kubernetes guests with a local CNI bridge, tenant service account, Pod pulls, and Event checks |
 | `nix/crafted/` | Deterministic crafted-image fixtures built with nixpkgs python (no network) |
 
 ## Flavors (Phase V queue, `docs/security/REVIEW_STATUS.md` section 14)
@@ -26,7 +27,14 @@ Pattern follows `~/Downloads/xtcp2`: thin `flake.nix`, all logic under `nix/`.
 | --- | --- | --- |
 | `baseline` | V-4 | T9.2 permission baseline empirically: root dir `0700`, state dir `0711`, socket `0660` `root:root`, content `0755`, bolt dir `0711`, `meta.db` `0644`, no debug socket, no metrics listener |
 | `unpack-error` | V-3 | SR-1-002: importing a crafted name-collision image discloses the host-internal snapshot path in the client-visible error (`expectRedaction = false` on the review HEAD; flip to `true` to verify the fix branch) |
-| `erofs-max-size` | V-2 | SR-1-001: an image layer annotation `containerd.io/snapshot/max-size` becomes a committed-snapshot label, and any label-bearing active snapshot forwards it as `X-containerd.mkfs.size`, which the daemon-side mkfs transform materializes as `rwlayer.img` of that size (`expectStripped = false` on the review HEAD; flip to `true` to verify the fix branch) |
+| `unpack-error-cri` | V-3 follow-up | Runs the same bounded error fixture through CRI `PullImage` against a loopback registry and compares the returned error on the review and fix branches; Kubernetes Pod events are outside this test |
+| `k8s-unpack-error` | V-3 follow-up | A namespace-limited service account creates a regular Pod and reads its image-pull failure Event; the review tree exposes `/var/lib/containerd/tmpmounts/...`, while the PR #3 fix redacts the host path |
+| `erofs-max-size` | V-2 | `ctr import` retains the image annotation as a committed-snapshot label but creates no writable image; an explicit-label control verifies the mkfs size consumer |
+| `erofs-cri-max-size` | V-2 | Default CRI transfer pull retains the image label but unpacks in convert mode without a writable image |
+| `erofs-cri-local-max-size` | V-2 | With `use_local_image_pull = true`, CRI pull creates a sparse writable image at the image-authored size; the fix branch strips the label and uses the configured default size |
+| `k8s-erofs-size` | V-2 follow-up | The same tenant Pod path with erofs block mode and opt-in local CRI pull creates a 64 MiB logical writable image on the review tree; PR #2 uses the 16 MiB default. No disk exhaustion is asserted |
+| `k8s-erofs-bounded` | V-2 bounded-storage follow-up | Mounts a disposable 48 MiB volume at `/var/lib/containerd`, pulls a tiny image whose descriptor requests a 1 GiB writable image, and checks an unrelated Pod before and after. Records actual allocated bytes and free space; the observed 1 GiB logical image did not deny the second Pod |
+| `k8s-erofs-dense` | V-2 dense-layer follow-up | Uses a cached, deterministic 100 MiB non-sparse layer and a 256 MiB containerd volume. The review tree reaches outer-filesystem allocation errors; PR #2 stops extraction inside the configured 16 MiB writable image. The later unrelated Pod succeeds on both branches |
 | `cri-socket-reachability` | V-6 | T5.1 / CVE-2020-15257 posture on a live daemon: guest root (control), guest nobody (0660/0600 perms), and a hostNetwork pod (path-based sockets invisible in the pod mount ns, no abstract socket owned by containerd, bundle dirs 0700) |
 | `metadata-bomb` | V-7 | T6.5 untrusted labels capped at 4096 B end-to-end: the V-2 snapshot-label vector (oversized `containerd.io/snapshot/*` annotation) rejected at import with the cap message, the under-cap control stored intact on the committed snapshot, and the images store rejecting oversized labels over the daemon API (grpcurl + the vendored `images.proto`) |
 | `pull-escape` | V-8 | T1.1 crafted-layer extraction suite: through-symlink writes with absolute targets (CVE-2025-47290 pattern, one naming the daemon state dir), a 6-level dot-dot entry name, an absolute entry name, deep nesting — sanitized in-root (import completes, every marker inside the snapshot), host sentinels clean |
@@ -36,27 +44,59 @@ Pattern follows `~/Downloads/xtcp2`: thin `flake.nix`, all logic under `nix/`.
 
 ## Usage
 
+Each test app takes an evidence directory after `--`. Use `path:.` to test
+working-tree edits or `.#` to test the committed branch. For example:
+
 ```console
-$ nix build .#containerd                        # daemon from this tree
-$ nix run  .#test-baseline-vm                   # boots, asserts, powers off
-$ nix run  .#test-unpack-error-vm               # SR-1-002 PoC (confirm mode)
-$ nix run  .#test-erofs-max-size-vm             # SR-1-001 PoC (confirm mode)
-$ nix run  .#test-cri-socket-reachability-vm    # V-6 socket reachability battery
-$ nix run  .#test-metadata-bomb-vm              # V-7 label-cap battery
-$ nix run  .#test-pull-escape-vm                # V-8 extraction-escape suite
-$ nix run  .#test-cri-spec-diff-vm              # V-10 image-config → OCI spec battery
-$ nix run  .#test-cri-stream-soak-vm           # V-5 streaming soak + goroutine diff
-$ nix run  .#test-mock-registry-vm             # V-9 netpolicy: foreign urls + redirect screening
+$ nix run path:.#test-k8s-unpack-error-vm -- /tmp/k8s-unpack-error
+$ nix run path:.#test-k8s-erofs-size-vm -- /tmp/k8s-erofs-size
+$ nix run path:.#test-k8s-erofs-bounded-vm -- /tmp/k8s-erofs-bounded
+$ nix run path:.#test-k8s-erofs-dense-vm -- /tmp/k8s-erofs-dense
 ```
 
-The CRI flavor needs no network and no crictl: the pause fixture is imported under the
+The Kubernetes guests run one API server, kubelet, and the daemon built from
+the current tree. A namespace-limited service account submits a Pod without
+`hostNetwork` and reads its Events. The probe image is served from a loopback
+HTTP registry inside the guest; the test does not contact an external registry.
+The EROFS check records both logical bytes and allocated bytes for writable
+images created after the probe Pod. A larger sparse image alone does not prove
+storage exhaustion or daemon denial of service.
+The bounded-storage flavor isolates containerd's data on a small guest volume;
+its layer payload stays small so the 1 GiB annotation is the variable under
+test. It reports whether the second unrelated Pod succeeds or encounters
+`ENOSPC`. In the measured 48 MiB-volume runs, both branches completed that
+Pod, so this configuration did not demonstrate denial of service.
+The dense-layer flavor uses a fixed Python PRNG seed and nonce; Nix caches the
+resulting OCI tarball. It keeps the layer contents identical across the review
+and fix branches. The bounded 256 MiB volume is large enough for the layer
+download but reported outer-filesystem allocation errors during unpack on the review tree. A
+successful later unrelated Pod means this test did not show sustained node
+denial of service.
+
+```console
+$ nix build .#containerd                        # daemon from this tree
+$ nix run path:.#test-baseline-vm -- <evidence-dir>                 # permission baseline
+$ nix run path:.#test-unpack-error-vm -- <evidence-dir>             # ctr import error
+$ nix run path:.#test-unpack-error-cri-vm -- <evidence-dir>         # CRI PullImage error
+$ nix run path:.#test-erofs-max-size-vm -- <evidence-dir>           # ctr import and label control
+$ nix run path:.#test-erofs-cri-max-size-vm -- <evidence-dir>       # default CRI transfer
+$ nix run path:.#test-erofs-cri-local-max-size-vm -- <evidence-dir> # opt-in local CRI pull
+$ nix run path:.#test-cri-socket-reachability-vm -- <evidence-dir>  # V-6 socket reachability
+$ nix run path:.#test-metadata-bomb-vm -- <evidence-dir>            # V-7 label cap
+$ nix run path:.#test-pull-escape-vm -- <evidence-dir>              # V-8 extraction escape
+$ nix run path:.#test-cri-spec-diff-vm -- <evidence-dir>            # V-10 OCI spec
+$ nix run path:.#test-cri-stream-soak-vm -- <evidence-dir>          # V-5 streaming soak
+$ nix run path:.#test-mock-registry-vm -- <evidence-dir>            # V-9 destination policy
+```
+
+The `cri-socket-reachability` flavor needs no external network or crictl: the pause fixture is imported under the
 pinned sandbox-image name (`registry.k8s.io/pause:3.10.2`) into `k8s.io`, so
 `ensurePauseImageExists` resolves it locally; CRI is driven with grpcurl + the vendored
 `k8s.io/cri-api` `api.proto`. protojson omits zero values — the driver passes
 `-emit-defaults` so SANDBOX_READY / CONTAINER_RUNNING / exitCode 0 assertions read correctly.
 
-Runners print a summary; the full serial log lands in the evidence
-directory under `~/.cache/containerd-review/<flavor>/<timestamp>/serial.log`.
+Runners print a summary and save the full `serial.log` in the evidence
+directory you pass after `--`.
 
 ## Fix-branch verification
 
@@ -69,18 +109,25 @@ tree of its own — overlay it from this branch):
 $ git worktree add /tmp/fix-sr1001 security/fix/sr-1-001-unpack-max-size-label
 $ cd /tmp/fix-sr1001
 $ cp -r <this-checkout>/nix <this-checkout>/flake.nix <this-checkout>/flake.lock .
-$ git add -N nix flake.nix flake.lock   # flakes only see tracked files
-$ nix run .#test-erofs-max-size-vm-fixed -- <evidence-dir>
+$ nix run path:/tmp/fix-sr1001#test-erofs-max-size-vm-fixed -- <evidence-dir>
+$ nix run path:/tmp/fix-sr1001#test-erofs-cri-max-size-vm-fixed -- <evidence-dir>
+$ nix run path:/tmp/fix-sr1001#test-erofs-cri-local-max-size-vm-fixed -- <evidence-dir>
+$ nix run path:/tmp/fix-sr1001#test-k8s-erofs-size-vm-fixed -- <evidence-dir>
+$ nix run path:/tmp/fix-sr1001#test-k8s-erofs-bounded-vm-fixed -- <evidence-dir>
+$ nix run path:/tmp/fix-sr1001#test-k8s-erofs-dense-vm-fixed -- <evidence-dir>
 ```
 
 Both fix branches are verified this way: the SR-1-001 branch strips the
-label while keeping the sanctioned path working, and the SR-1-002 branch
+image-derived label while keeping explicit labels working, and the SR-1-002 branch
 redacts host layout while keeping the offending entry name
 (`[redacted]/SR_1_002_POC`).
+For the CRI error follow-up, run `test-unpack-error-cri-vm-fixed` from the
+SR-1-002 fix worktree with the same Nix overlay. Run
+`test-k8s-unpack-error-vm-fixed` there for the tenant Event comparison.
 
 Requirements: `/dev/kvm` (or override `accel` to `tcg` in `mkVmCheck.nix`),
-~2 GB RAM per guest. Nothing on the host is modified; guests power themselves
-off after their self-test.
+about 8 GiB RAM for a Kubernetes guest (smaller guests vary). The tests leave
+host daemon state alone; guests power themselves off after their self-test.
 
 ## Conventions
 

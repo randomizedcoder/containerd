@@ -10,6 +10,7 @@
 # Flavor set (Phase V queue, REVIEW_STATUS.md section 14):
 #   baseline      V-4  T9.2 empirical permission baseline
 #   unpack-error  V-3  SR-1-002 unpack error propagation (host-path disclosure)
+#   unpack-error-cri  V-3 follow-up: same fixture through CRI PullImage
 #
 {
   pkgs,
@@ -46,14 +47,22 @@ let
     # expectStripped   = SR-1-001 fix branch
     inherit expectRedaction expectStripped;
   };
+  k8s = import ./k8s {
+    inherit pkgs lib microvm nixpkgs expectRedaction expectStripped;
+    containerdPackage = binaries.containerd;
+    runcPackage = pkgs.runc;
+  };
 in
 {
-  packages = binaries // {
+  packages = binaries // k8s.packages // {
     # The per-flavor microvm runner scripts, for direct inspection:
     #   nix build .#vm-baseline && ./result/bin/microvm-run
     vm-baseline = microvms.vms.baseline;
     vm-unpack-error = microvms.vms.unpack-error;
+    vm-unpack-error-cri = microvms.vms.unpack-error-cri;
     vm-erofs-max-size = microvms.vms.erofs-max-size;
+    vm-erofs-cri-max-size = microvms.vms.erofs-cri-max-size;
+    vm-erofs-cri-local-max-size = microvms.vms.erofs-cri-local-max-size;
     vm-cri-socket-reachability = microvms.vms.cri-socket-reachability;
     vm-metadata-bomb = microvms.vms.metadata-bomb;
     vm-pull-escape = microvms.vms.pull-escape;
@@ -62,10 +71,13 @@ in
     vm-mock-registry = microvms.vms.mock-registry;
   };
 
-  apps = {
+  apps = k8s.apps // {
     test-baseline-vm = microvms.apps.test-baseline-vm;
     test-unpack-error-vm = microvms.apps.test-unpack-error-vm;
+    test-unpack-error-cri-vm = microvms.apps.test-unpack-error-cri-vm;
     test-erofs-max-size-vm = microvms.apps.test-erofs-max-size-vm;
+    test-erofs-cri-max-size-vm = microvms.apps.test-erofs-cri-max-size-vm;
+    test-erofs-cri-local-max-size-vm = microvms.apps.test-erofs-cri-local-max-size-vm;
     test-cri-socket-reachability-vm = microvms.apps.test-cri-socket-reachability-vm;
     test-metadata-bomb-vm = microvms.apps.test-metadata-bomb-vm;
     test-pull-escape-vm = microvms.apps.test-pull-escape-vm;

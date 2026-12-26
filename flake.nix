@@ -98,7 +98,14 @@
 
         apps = aggregator.apps // {
           test-unpack-error-vm-fixed = aggregatorFixed.apps.test-unpack-error-vm;
+          test-unpack-error-cri-vm-fixed = aggregatorFixed.apps.test-unpack-error-cri-vm;
+          test-k8s-unpack-error-vm-fixed = aggregatorFixed.apps.test-k8s-unpack-error-vm;
+          test-k8s-erofs-size-vm-fixed = aggregatorFixed.apps.test-k8s-erofs-size-vm;
+          test-k8s-erofs-bounded-vm-fixed = aggregatorFixed.apps.test-k8s-erofs-bounded-vm;
+          test-k8s-erofs-dense-vm-fixed = aggregatorFixed.apps.test-k8s-erofs-dense-vm;
           test-erofs-max-size-vm-fixed = aggregatorFixed.apps.test-erofs-max-size-vm;
+          test-erofs-cri-max-size-vm-fixed = aggregatorFixed.apps.test-erofs-cri-max-size-vm;
+          test-erofs-cri-local-max-size-vm-fixed = aggregatorFixed.apps.test-erofs-cri-local-max-size-vm;
         };
       }
     );

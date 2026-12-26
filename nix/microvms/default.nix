@@ -54,6 +54,10 @@ let
   craftedUnpackError = import ../crafted/unpack-error-image.nix {
     inherit pkgs lib;
   };
+  craftedUnpackErrorOci = import ../crafted/unpack-error-image.nix {
+    inherit pkgs lib;
+    format = "oci";
+  };
   craftedErofsMaxSize = import ../crafted/erofs-max-size-image.nix {
     inherit pkgs lib;
   };
@@ -198,6 +202,28 @@ let
     failPattern = "CONTAINERD_VM_.*_FAIL";
   };
 
+  unpackErrorCriVm = mkVm {
+    sink = "unpack-error";
+    hostname = "containerd-unpack-error-cri";
+    craftedImage = craftedUnpackErrorOci;
+    unpackErrorCri = true;
+    inherit criApiProto expectRedaction;
+  };
+  unpackErrorCriCheck = mkVmCheck {
+    name = "unpack-error-cri";
+    vm = unpackErrorCriVm;
+    sentinels = [
+      "CONTAINERD_VM_DAEMON_UP_PASS"
+      "CONTAINERD_VM_IMPORT_REJECTED_PASS"
+      "CONTAINERD_VM_BAD_ENTRY_NAMED_PASS"
+      (
+        if expectRedaction then "CONTAINERD_VM_HOST_PATH_REDACTED_PASS"
+        else "CONTAINERD_VM_HOST_PATH_DISCLOSED_PASS"
+      )
+    ];
+    failPattern = "CONTAINERD_VM_.*_FAIL";
+  };
+
   #
   # erofs-max-size (V-2, SR-1-001)
   #
@@ -224,8 +250,46 @@ let
         if expectStripped then "CONTAINERD_VM_LABEL_STRIPPED_PASS"
         else "CONTAINERD_VM_LABEL_FROM_IMAGE_PASS"
       )
+      "CONTAINERD_VM_IMAGE_ALONE_NO_MKFS_PASS"
       "CONTAINERD_VM_DEFAULT_SIZE_PASS"
       "CONTAINERD_VM_MATERIALIZED_SIZE_PASS"
+    ];
+    failPattern = "CONTAINERD_VM_.*_FAIL";
+  };
+
+  erofsCriMaxSizeVm = mkVm {
+    sink = "erofs-cri-max-size";
+    hostname = "containerd-erofs-cri-max-size";
+    craftedErofsImage = craftedErofsMaxSize;
+    inherit criApiProto expectStripped;
+  };
+  erofsCriMaxSizeCheck = mkVmCheck {
+    name = "erofs-cri-max-size";
+    vm = erofsCriMaxSizeVm;
+    sentinels = [
+      "CONTAINERD_VM_DAEMON_UP_PASS"
+      "CONTAINERD_VM_CRI_PULL_PASS"
+      "CONTAINERD_VM_CRI_LABEL_PASS"
+      "CONTAINERD_VM_CRI_SIZE_PASS"
+    ];
+    failPattern = "CONTAINERD_VM_.*_FAIL";
+  };
+
+  erofsCriLocalMaxSizeVm = mkVm {
+    sink = "erofs-cri-max-size";
+    hostname = "containerd-erofs-cri-local-max-size";
+    craftedErofsImage = craftedErofsMaxSize;
+    erofsCriLocalPull = true;
+    inherit criApiProto expectStripped;
+  };
+  erofsCriLocalMaxSizeCheck = mkVmCheck {
+    name = "erofs-cri-local-max-size";
+    vm = erofsCriLocalMaxSizeVm;
+    sentinels = [
+      "CONTAINERD_VM_DAEMON_UP_PASS"
+      "CONTAINERD_VM_CRI_PULL_PASS"
+      "CONTAINERD_VM_CRI_LABEL_PASS"
+      "CONTAINERD_VM_CRI_SIZE_PASS"
     ];
     failPattern = "CONTAINERD_VM_.*_FAIL";
   };
@@ -440,7 +504,10 @@ in
   vms = {
     baseline = baselineVm;
     unpack-error = unpackErrorVm;
+    unpack-error-cri = unpackErrorCriVm;
     erofs-max-size = erofsMaxSizeVm;
+    erofs-cri-max-size = erofsCriMaxSizeVm;
+    erofs-cri-local-max-size = erofsCriLocalMaxSizeVm;
     cri-socket-reachability = criSocketReachabilityVm;
     cri-spec-diff = criSpecDiffVm;
     cri-stream-soak = criStreamSoakVm;
@@ -452,7 +519,10 @@ in
   apps = {
     test-baseline-vm = baselineCheck.app;
     test-unpack-error-vm = unpackErrorCheck.app;
+    test-unpack-error-cri-vm = unpackErrorCriCheck.app;
     test-erofs-max-size-vm = erofsMaxSizeCheck.app;
+    test-erofs-cri-max-size-vm = erofsCriMaxSizeCheck.app;
+    test-erofs-cri-local-max-size-vm = erofsCriLocalMaxSizeCheck.app;
     test-cri-socket-reachability-vm = criSocketReachabilityCheck.app;
     test-cri-spec-diff-vm = criSpecDiffCheck.app;
     test-cri-stream-soak-vm = criStreamSoakCheck.app;
@@ -464,7 +534,10 @@ in
   checks = {
     vm-baseline = baselineCheck.check;
     vm-unpack-error = unpackErrorCheck.check;
+    vm-unpack-error-cri = unpackErrorCriCheck.check;
     vm-erofs-max-size = erofsMaxSizeCheck.check;
+    vm-erofs-cri-max-size = erofsCriMaxSizeCheck.check;
+    vm-erofs-cri-local-max-size = erofsCriLocalMaxSizeCheck.check;
     vm-cri-socket-reachability = criSocketReachabilityCheck.check;
     vm-cri-spec-diff = criSpecDiffCheck.check;
     vm-cri-stream-soak = criStreamSoakCheck.check;
