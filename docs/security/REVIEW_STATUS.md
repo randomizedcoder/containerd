@@ -32,7 +32,7 @@
 | Phase | Scope (plan §12) | Status | Notes |
 | :-- | :--- | :--- | :--- |
 | 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` clean (P0.5); gosec run + triaged (P0.7); govulncheck run for T8.1 |
-| 1 | Tracks 1–4 (untrusted-input surfaces) | **Done** | Track 1 findings: SR-1-001 and SR-1-002 (hardening); Tracks 2–4: no vulnerability candidates — Track 2 all fixes verified present; Track 3 restore surface removed from tree (3 CVE-2026-* sinks gone); Track 4 SSRF screening default-enforced (callscreen/netpolicy). Fixes for SR-1-001/SR-1-002 proposed in fork PRs #2/#3 |
+| 1 | Tracks 1–4 (untrusted-input surfaces) | **Done** | Track 1 findings: SR-1-001 and SR-1-002 (hardening); Tracks 2–4: no vulnerability candidates — Track 2 all fixes verified present; Track 3 restore surface removed from tree (3 CVE-2026-* sinks gone); Track 4 SSRF screening default-enforced (callscreen/netpolicy). Fixes for SR-1-001/SR-1-002 upstreamed by the contributor as upstream PRs [#14898](https://github.com/containerd/containerd/pull/14898) and [#14888](https://github.com/containerd/containerd/pull/14888) (fork PRs #2/#3 were the staging copies) |
 | 2 | Tracks 5–7 (daemon, runtime, storage) | **Done** | No vulnerability candidates across all three tracks: CVE-2020-15257 pattern absent daemon-side; RUN-003 operator-config-only; CVE-2024-25621 fix+migrations present; metadata-bomb bounded 4096 B/label at all four stores; content store digest-verified at commit with fs-verity at publish; streaming lifecycle audited with all three regression fixes verified and no new instances; ContainerLogs absent from this CRI API version. §8–§10. |
 | 3 | Tracks 8–9 + summary report (D3) | **Done** | Track 8: zero module-dependency vulns; 6 reachable stdlib findings (go1.27.4 → fixed in 1.27.5) recorded as toolchain-upgrade items; vendor tree drift-free. Track 9: docs consistency clean — no stale paths, no baseline-claim mismatches, no advisory errors. Summary report written (§15). |
 | V | Deferred verification of queued candidates | **Done** (2026-12-25) | All ten queue items executed to green (sections 14.2–14.11) in disposable NixOS microvms (fork-local flake on `security/phase-v-microvms`) running a daemon built from the review tree; both findings' PoCs confirmed and both fix branches verified; queue-complete note at 14.12 |
@@ -301,8 +301,8 @@ Two hardening items (SR-1-001 and SR-1-002) are recorded below.
 
 | ID | Track / component | Threat model | Class | Description | Evidence | PoC status | Disposition | Status |
 | :-- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| SR-1-001 | T1.8 / `plugins/snapshots/erofs/erofs.go:277`, `core/unpack/unpacker.go:388` | STORE-002 | Hardening (availability) | Image layer-descriptor annotations under `containerd.io/snapshot/*` become snapshot labels. In optional EROFS block mode with local CRI pulls, `max-size` selects the unpack-time writable-image size. In a 2 GiB Kubernetes VM, 350 paced crafted-Pod requests drove storage near exhaustion at the request-250 control window: all ten unrelated Pods were evicted with `DiskPressure` on the review tree, while all ten succeeded with PR #2. Both trees later exhausted storage under continued Pod creation. | `erofs.go:277-288,660-682`; `FilterInheritedLabels`; VM evidence in 14.5 | Live daemon and Pod-API load test; matched review/fix window confirms earlier disk pressure, not a distinct exploit beyond authorized resource exhaustion | Strip image-derived `max-size` in `layerSnapshotLabels`; retain sanctioned explicit-label path | Fork PR #2; human review before upstream proposal |
-| SR-1-002 | T1.7 / `core/unpack/unpacker.go` `topHalf` apply-error wrap; `pkg/archive/tar.go` error strings | — | Hardening | Extraction/unpack errors embed host-internal paths (snapshotter directory layout, snapshot keys); a namespace-limited Kubernetes service account can read the path in its Pod's failure Event. No credentials; layout-only disclosure. | `"failed to extract layer (%s %s) to %s as %q"`; `fs.RootPath`/`os.*` errors carry host paths | PoC against live daemon through `ctr`, CRI, and a regular tenant Pod (V-3, 14.4); fix branch verified on the same paths | Consider path redaction in errors returned to clients; note §2.4 best-effort stance. Chosen: best-effort regex redaction at the five error-creation sites in `core/unpack` (`redactError`, preserves `Unwrap` for errdefs; full error logged server-side); verification improved it to keep the offending entry name (final path segment) | Fix proposed: [PR #3](https://github.com/randomizedcoder/containerd/pull/3) — branch `security/fix/sr-1-002-unpack-error-redaction` (fork `main` only); verified: host layout redacted, entry name kept (`[redacted]/SR_1_002_POC`) |
+| SR-1-001 | T1.8 / `plugins/snapshots/erofs/erofs.go:277`, `core/unpack/unpacker.go:388` | STORE-002 | Hardening (availability) | Image layer-descriptor annotations under `containerd.io/snapshot/*` become snapshot labels. In optional EROFS block mode with local CRI pulls, `max-size` selects the unpack-time writable-image size. In a 2 GiB Kubernetes VM, 350 paced crafted-Pod requests drove storage near exhaustion at the request-250 control window: all ten unrelated Pods were evicted with `DiskPressure` on the review tree, while all ten succeeded with PR #2. Both trees later exhausted storage under continued Pod creation. | `erofs.go:277-288,660-682`; `FilterInheritedLabels`; VM evidence in 14.5 | Live daemon and Pod-API load test; matched review/fix window confirms earlier disk pressure, not a distinct exploit beyond authorized resource exhaustion | Strip image-derived `max-size` in `layerSnapshotLabels`; retain sanctioned explicit-label path | Fork PR #2; upstreamed by the contributor as upstream [PR #14898](https://github.com/containerd/containerd/pull/14898) (2026-12-27) — branch rebased onto current upstream `main` at 68fb60964, patch-identical to the Phase V-verified e5cdba4b2 |
+| SR-1-002 | T1.7 / `core/unpack/unpacker.go` `topHalf` apply-error wrap; `pkg/archive/tar.go` error strings | — | Hardening | Extraction/unpack errors embed host-internal paths (snapshotter directory layout, snapshot keys); a namespace-limited Kubernetes service account can read the path in its Pod's failure Event. No credentials; layout-only disclosure. | `"failed to extract layer (%s %s) to %s as %q"`; `fs.RootPath`/`os.*` errors carry host paths | PoC against live daemon through `ctr`, CRI, and a regular tenant Pod (V-3, 14.4); fix branch verified on the same paths | Consider path redaction in errors returned to clients; note §2.4 best-effort stance. Chosen: best-effort regex redaction at the five error-creation sites in `core/unpack` (`redactError`, preserves `Unwrap` for errdefs; full error logged server-side); verification improved it to keep the offending entry name (final path segment) | Fix proposed: [PR #3](https://github.com/randomizedcoder/containerd/pull/3) — branch `security/fix/sr-1-002-unpack-error-redaction` (fork `main` only); verified: host layout redacted, entry name kept (`[redacted]/SR_1_002_POC`). Upstreamed by the contributor as upstream [PR #14888](https://github.com/containerd/containerd/pull/14888) (2026-12-26) — branch rebased onto current upstream `main`; upstream bot review (Copilot PR reviewer) addressed in follow-up commits 7ccd477ae (colon-separated mount-option lists redacted, regression tests) and 8ac616afd (gRPC round-trip regression test; the claimed transfer-proxy detail re-join was verified empirically and refuted for these error shapes — details serialize only leaf messages, where the paths do not live). Replies to review comments are the contributor's |
 
 **Remediation workflow (started 2026-12-24):** each finding gets its own fix branch
 (`security/fix/<id>-<slug>`) cut from `origin/main`, with a PR targeting the fork's `main`
@@ -310,6 +310,17 @@ only (never upstream). The fix branches carry code + tests only; this status doc
 updated on `security/review-plan` with the PR reference. SR-1-001 remains an availability hardening
 proposal after sustained-load testing; SR-1-002 remains a hardening proposal. Phase V verification
 of both fixes is recorded in 14.4 and 14.5.
+
+**Upstreaming (2026-12-26/27, contributor decision):** both fix branches were rebased onto
+current upstream `main` (patch-identical to the Phase V-verified commits — verified via
+patch-id and tree comparison; SR-1-001 at 68fb60964, SR-1-002 at d932879f0) and opened
+upstream by the human contributor per CONTRIBUTING (PRs opened by a human):
+
+- [containerd/containerd#14888](https://github.com/containerd/containerd/pull/14888) — SR-1-002 redaction (opened 2026-12-26). Upstream bot review (Copilot) raised three comments: colon-separated mount-option lists leaked paths after the first (fixed in 7ccd477ae with regression tests using the real `mountAt` error format); daemon roots containing spaces (documented best-effort limitation — widening the match would redact media types/digests/URLs the tests deliberately protect); a claimed gRPC status-details round-trip re-joining unredacted paths (verified empirically and refuted — the transfer service never attaches details server-side, and `errorDetails` serializes only leaf messages; behavior pinned by the round-trip regression test in 8ac616afd). CI re-ran green on both follow-ups locally (build, vet, gofmt, tests, race, golangci-lint).
+- [containerd/containerd#14898](https://github.com/containerd/containerd/pull/14898) — SR-1-001 max-size label strip (opened 2026-12-27).
+
+Fork PRs #2/#3 remain as staging copies (same branch heads). Replies to upstream review
+comments are written by the contributor.
 
 ## 14. Phase V — deferred verification queue (plan decision D4)
 
@@ -819,8 +830,8 @@ upgrade recommendation (Go 1.27.5) came from govulncheck.
 
 | ID | Title | Class | Status | Remediation |
 | :--- | :--- | :--- | :--- | :--- |
-| SR-1-001 | Image layer `max-size` annotation controls EROFS unpack-time image size on optional local CRI pulls | Hardening (availability) | Ten delayed unrelated Pods evicted with `DiskPressure` on review tree, ten succeeded with PR #2 in matched `/16` CNI test; later saturation occurred even with fix (V-2, 14.5) | Fork PR #2 (strip label in `layerSnapshotLabels`) |
-| SR-1-002 | Unpack error strings embed host-internal paths (snapshotter dirs) and reach a tenant-readable Pod Event | Hardening (info disclosure, layout-only) | Regular-Pod tenant disclosure confirmed (V-3, 14.4); fix redaction verified | Fork PR #3 (redaction in `core/unpack`) |
+| SR-1-001 | Image layer `max-size` annotation controls EROFS unpack-time image size on optional local CRI pulls | Hardening (availability) | Ten delayed unrelated Pods evicted with `DiskPressure` on review tree, ten succeeded with PR #2 in matched `/16` CNI test; later saturation occurred even with fix (V-2, 14.5) | Upstream [PR #14898](https://github.com/containerd/containerd/pull/14898) (strip label in `layerSnapshotLabels`; fork PR #2 was the staging copy) |
+| SR-1-002 | Unpack error strings embed host-internal paths (snapshotter dirs) and reach a tenant-readable Pod Event | Hardening (info disclosure, layout-only) | Regular-Pod tenant disclosure confirmed (V-3, 14.4); fix redaction verified | Upstream [PR #14888](https://github.com/containerd/containerd/pull/14888) (redaction in `core/unpack`; fork PR #3 was the staging copy) |
 
 ### 15.5 Recommendations
 
@@ -829,8 +840,14 @@ upgrade recommendation (Go 1.27.5) came from govulncheck.
 2. Review SR-1-001 as availability hardening. The matched VM run showed ten
    unrelated Pod evictions with `DiskPressure` on the review tree and ten
    successes with fork PR #2, but both trees later exhausted storage (14.5).
-3. Review fork PR #3 as a hardening proposal after human review. Its tenant-visible
+   Upstreamed by the contributor as upstream PR #14898 (2026-12-27); now
+   pending upstream maintainer review.
+3. Review SR-1-002 as a hardening proposal after human review. Its tenant-visible
    path disclosure and redaction comparison remain as recorded in 14.4.
+   Upstreamed by the contributor as upstream PR #14888 (2026-12-26); upstream bot
+   review addressed in follow-up commits (see section 13 upstreaming note);
+   now pending upstream maintainer review — replies to review comments are
+   the contributor's.
 4. The original Phase V queue is complete (14.12). Continue treating the fixed-branch
    zero-free-space sample and post-load failure as limits on PR #2, not proof of a
    general disk-exhaustion defense.
