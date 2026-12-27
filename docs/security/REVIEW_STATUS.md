@@ -32,7 +32,7 @@
 | Phase | Scope (plan §12) | Status | Notes |
 | :-- | :--- | :--- | :--- |
 | 0 | Setup: toolchain, `make check` baseline, governing docs read | **Done** (tooling baseline recorded; see §3) | `make check` clean (P0.5); gosec run + triaged (P0.7); govulncheck run for T8.1 |
-| 1 | Tracks 1–4 (untrusted-input surfaces) | **Done** | Track 1 findings: SR-1-001, SR-1-002 (hardening); Tracks 2–4: no vulnerability candidates — Track 2 all fixes verified present; Track 3 restore surface removed from tree (3 CVE-2026-* sinks gone); Track 4 SSRF screening default-enforced (callscreen/netpolicy). Fixes for SR-1-001/SR-1-002 proposed in fork PRs #2/#3 |
+| 1 | Tracks 1–4 (untrusted-input surfaces) | **Done** | Track 1 findings: SR-1-001 and SR-1-002 (hardening); Tracks 2–4: no vulnerability candidates — Track 2 all fixes verified present; Track 3 restore surface removed from tree (3 CVE-2026-* sinks gone); Track 4 SSRF screening default-enforced (callscreen/netpolicy). Fixes for SR-1-001/SR-1-002 upstreamed by the contributor as upstream PRs [#14898](https://github.com/containerd/containerd/pull/14898) and [#14888](https://github.com/containerd/containerd/pull/14888) (fork PRs #2/#3 were the staging copies) |
 | 2 | Tracks 5–7 (daemon, runtime, storage) | **Done** | No vulnerability candidates across all three tracks: CVE-2020-15257 pattern absent daemon-side; RUN-003 operator-config-only; CVE-2024-25621 fix+migrations present; metadata-bomb bounded 4096 B/label at all four stores; content store digest-verified at commit with fs-verity at publish; streaming lifecycle audited with all three regression fixes verified and no new instances; ContainerLogs absent from this CRI API version. §8–§10. |
 | 3 | Tracks 8–9 + summary report (D3) | **Done** | Track 8: zero module-dependency vulns; 6 reachable stdlib findings (go1.27.4 → fixed in 1.27.5) recorded as toolchain-upgrade items; vendor tree drift-free. Track 9: docs consistency clean — no stale paths, no baseline-claim mismatches, no advisory errors. Summary report written (§15). |
 | V | Deferred verification of queued candidates | **Done** (2026-12-25) | All ten queue items executed to green (sections 14.2–14.11) in disposable NixOS microvms (fork-local flake on `security/phase-v-microvms`) running a daemon built from the review tree; both findings' PoCs confirmed and both fix branches verified; queue-complete note at 14.12 |
@@ -68,8 +68,8 @@
 | T1.4 | Decompression bombs; unbounded `io.Copy` (CVE-2023-25153 pattern) | **Done** | Import path (`core/images/archive/importer.go`): all ingestion is streamed via `content.WriteBlob` (declared-size enforced, digest computed on write); JSON documents capped at 20 MiB (`jsonLimit`) — the CVE-2023-25153 fix posture is present. Import never writes to host paths (blobs only). Pull path: blobs verified against `desc.Size`/`desc.Digest` at content-store commit; decompression is streaming (32 KiB pooled buffer); manifest fetch capped at `MaxManifestSize` (4 MiB, resolver.go:66). Residual: decompression bombs → disk/CPU exhaustion = STORE-002 (documented, quota guidance). No new issue. |
 | T1.5 | Manifest/index parser ambiguity (GHSA-5j5w-g665-5m35 pattern) | **Done** | `validateMediaType` present in `core/images/image.go:394` (rejects manifest-vs-index type confusion) and invoked at 4 sites (168, 206, 345, 363). Schema1 rejected outright in v2 resolver (`resolver.go`: "no longer supported since containerd 2.0"). Registry responses' `Content-Type` stripped of parameters before descriptor typing. No issue. |
 | T1.6 | Native EROFS layer → kernel parser (STORE-006) | **Done** | Confirmed as documented: `plugins/diff/erofs/differ.go` `fastcopy` mode copies a native EROFS blob verbatim to `layer.erofs` with no userspace validation; the snapshotter mounts it via loop device (type `erofs`) and the kernel parses attacker-controlled bytes. Optional dm-verity (`applyDmverityPolicy`) adds at-rest verification where configured. Matches STORE-006: accepted-by-design residual, kernel EROFS driver is a TCB dependency. No action. |
-| T1.7 | Unpack error surfacing → info disclosure | **Done** | Extraction errors embed host-internal paths (snapshot keys, snapshotter dir paths via `fs.RootPath` failures, apply error wrapping in `unpacker.go` `topHalf`). These propagate to the pull client (CRI `PullImage` error → Pod events), disclosing node-local layout to a tenant referencing a crafted image. No credentials; layout-only disclosure. → **SR-1-002** (hardening). |
-| T1.8 | Backend-specific input handling: devmapper/btrfs/blockfile (D2 full depth) | **Done** | All three are metadata-driven (keys/parent chains), no direct image-content dereference. **Label-inheritance pattern confirmed** (core finding for this track): image *layer descriptor annotations* with prefix `containerd.io/snapshot/` are inherited into snapshot labels (`FilterInheritedLabels`, applied in `unpacker.go` `layerSnapshotLabels`). Consumers enumerated: (a) devmapper fstype label — inheritable but always overwritten by the snapshotter's own `WithLabels` before use (`WithLabels` merges, later-wins; `mkfs` uses config only) — path closed; (b) `containerd.io/snapshot/max-size` — consumed by erofs block-mode `writableSize` → `X-containerd.mkfs.size` for the writable ext4 image; image annotation can set an arbitrary size (disk-exhaustion / self-DoS) → **SR-1-001** (hardening; non-default erofs-block-mode config; STORE-002 class); (c) uidmapping/gidmapping labels — explicitly deleted from image annotations by the unpacker (good defense, `unpacker.go:393`); (d) `overlay.upperdir` — write-only label (set at Stat/Update, never read back); (e) erofs deliberately uses `io.containerd.erofs.v1/` prefix for its own labels with an explicit comment about image-annotation spoofing (`blobsource.go:33`) — exemplary pattern. btrfs uses subvolume operations only; blockfile sizes derive from parent-chain metadata. |
+| T1.7 | Unpack error surfacing → info disclosure | **Done** | Extraction errors embed host-internal paths (snapshot keys, snapshotter dir paths via `fs.RootPath` failures, apply error wrapping in `unpacker.go` `topHalf`). A live-daemon `ctr images import`, CRI `PullImage`, and a regular Kubernetes Pod reproduced the node-local path; a namespace-limited service account read it in the Pod Event. No credentials; layout-only disclosure. → **SR-1-002** (hardening). |
+| T1.8 | Backend-specific input handling: devmapper/btrfs/blockfile (D2 full depth) | **Done** | All three are metadata-driven (keys/parent chains), no direct image-content dereference. **Label-inheritance pattern confirmed** (core finding for this track): image *layer descriptor annotations* with prefix `containerd.io/snapshot/` are inherited into snapshot labels (`FilterInheritedLabels`, applied in `unpacker.go` `layerSnapshotLabels`). Consumers enumerated: (a) devmapper fstype label — inheritable but always overwritten by the snapshotter's own `WithLabels` before use (`WithLabels` merges, later-wins; `mkfs` uses config only) — path closed; (b) `containerd.io/snapshot/max-size` — consumed by erofs block-mode `writableSize` → `X-containerd.mkfs.size` for the writable ext4 image; image annotation can set an arbitrary size (size control on local CRI pulls; a matched sustained-load VM run evicted ten unrelated Pods on the review tree while all ten succeeded with PR #2) → **SR-1-001** (availability hardening under non-default erofs-block-mode config; STORE-002 class); (c) uidmapping/gidmapping labels — explicitly deleted from image annotations by the unpacker (good defense, `unpacker.go:393`); (d) `overlay.upperdir` — write-only label (set at Stat/Update, never read back); (e) erofs deliberately uses `io.containerd.erofs.v1/` prefix for its own labels with an explicit comment about image-annotation spoofing (`blobsource.go:33`) — exemplary pattern. btrfs uses subvolume operations only; blockfile sizes derive from parent-chain metadata. |
 
 ### 4.2 Regression-class dispositions
 
@@ -293,24 +293,34 @@
 ### 12.2 Observations (no findings)
 
 - Docs consistency pass is clean: no stale code paths, no baseline-claim mismatches, no advisory-reference errors. The only empirical gap is runtime behavior, deferred to Phase V per plan decision D4.
-- The two hardening findings of this review (SR-1-001, SR-1-002) are not covered by THREAT_MODEL.md's advisory list — expected, since both were classified as hardening, not vulnerability candidates.
+- SR-1-001 shows earlier cross-Pod disk pressure under sustained load, but both trees exhaust storage under continued authorized Pod creation. It is recorded as availability hardening, alongside SR-1-002. Neither has a published advisory.
 
 ## 13. Findings log (plan §10 format)
 
-No vulnerability candidates yet. Hardening items recorded below.
+Two hardening items (SR-1-001 and SR-1-002) are recorded below.
 
 | ID | Track / component | Threat model | Class | Description | Evidence | PoC status | Disposition | Status |
 | :-- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| SR-1-001 | T1.8 / `plugins/snapshots/erofs/erofs.go:277`, `core/unpack/unpacker.go:388` | STORE-002 (adjacent) | Hardening | Image layer-descriptor annotations in the `containerd.io/snapshot/*` namespace are inherited into snapshot labels; `containerd.io/snapshot/max-size` is consumed by the erofs snapshotter's block-mode `writableSize()` and forwarded as `X-containerd.mkfs.size`, so a crafted manifest annotation can choose an arbitrary writable-ext4-image size (disk exhaustion) or break its own unpack (tiny size). No boundary bypass beyond the documented STORE-002 class; erofs block mode is non-default, opt-in. | erofs.go:277-288, 660-682; `FilterInheritedLabels` (`core/snapshots/snapshotter.go:409`) | PoC-against-daemon done (V-2, 14.5: inheritance + consumption confirmed on the review HEAD; fix branch verified) | Suggest stripping `max-size` from image-derived annotations in `layerSnapshotLabels` (as already done for uid/gid mapping labels) or bounding the value against the configured default. Chosen: strip in `layerSnapshotLabels` (same as uid/gidmapping); CRI container-annotation path untouched | Fix proposed: [PR #2](https://github.com/randomizedcoder/containerd/pull/2) — branch `security/fix/sr-1-001-unpack-max-size-label` (fork `main` only); verified: label stripped, sanctioned label->size->rwlayer.img path intact |
-| SR-1-002 | T1.7 / `core/unpack/unpacker.go` `topHalf` apply-error wrap; `pkg/archive/tar.go` error strings | — | Hardening | Extraction/unpack errors embed host-internal paths (snapshotter directory layout, snapshot keys) and are returned to the pull client (CRI `PullImage` → Pod events), disclosing node-local filesystem layout to a tenant referencing a crafted image. No credentials; layout-only disclosure. | `"failed to extract layer (%s %s) to %s as %q"`; `fs.RootPath`/`os.*` errors carry host paths | PoC-against-daemon done (V-3, 14.4: disclosure confirmed on the review HEAD); fix branch verified (14.4) | Consider path redaction in errors returned across the CRI boundary; note §2.4 best-effort stance. Chosen: best-effort regex redaction at the five error-creation sites in `core/unpack` (`redactError`, preserves `Unwrap` for errdefs; full error logged server-side); verification improved it to keep the offending entry name (final path segment) | Fix proposed: [PR #3](https://github.com/randomizedcoder/containerd/pull/3) — branch `security/fix/sr-1-002-unpack-error-redaction` (fork `main` only); verified: host layout redacted, entry name kept (`[redacted]/SR_1_002_POC`) |
+| SR-1-001 | T1.8 / `plugins/snapshots/erofs/erofs.go:277`, `core/unpack/unpacker.go:388` | STORE-002 | Hardening (availability) | Image layer-descriptor annotations under `containerd.io/snapshot/*` become snapshot labels. In optional EROFS block mode with local CRI pulls, `max-size` selects the unpack-time writable-image size. In a 2 GiB Kubernetes VM, 350 paced crafted-Pod requests drove storage near exhaustion at the request-250 control window: all ten unrelated Pods were evicted with `DiskPressure` on the review tree, while all ten succeeded with PR #2. Both trees later exhausted storage under continued Pod creation. | `erofs.go:277-288,660-682`; `FilterInheritedLabels`; VM evidence in 14.5 | Live daemon and Pod-API load test; matched review/fix window confirms earlier disk pressure, not a distinct exploit beyond authorized resource exhaustion | Strip image-derived `max-size` in `layerSnapshotLabels`; retain sanctioned explicit-label path | Fork PR #2; upstreamed by the contributor as upstream [PR #14898](https://github.com/containerd/containerd/pull/14898) (2026-12-27) — branch rebased onto current upstream `main` at 68fb60964, patch-identical to the Phase V-verified e5cdba4b2 |
+| SR-1-002 | T1.7 / `core/unpack/unpacker.go` `topHalf` apply-error wrap; `pkg/archive/tar.go` error strings | — | Hardening | Extraction/unpack errors embed host-internal paths (snapshotter directory layout, snapshot keys); a namespace-limited Kubernetes service account can read the path in its Pod's failure Event. No credentials; layout-only disclosure. | `"failed to extract layer (%s %s) to %s as %q"`; `fs.RootPath`/`os.*` errors carry host paths | PoC against live daemon through `ctr`, CRI, and a regular tenant Pod (V-3, 14.4); fix branch verified on the same paths | Consider path redaction in errors returned to clients; note §2.4 best-effort stance. Chosen: best-effort regex redaction at the five error-creation sites in `core/unpack` (`redactError`, preserves `Unwrap` for errdefs; full error logged server-side); verification improved it to keep the offending entry name (final path segment) | Fix proposed: [PR #3](https://github.com/randomizedcoder/containerd/pull/3) — branch `security/fix/sr-1-002-unpack-error-redaction` (fork `main` only); verified: host layout redacted, entry name kept (`[redacted]/SR_1_002_POC`). Upstreamed by the contributor as upstream [PR #14888](https://github.com/containerd/containerd/pull/14888) (2026-12-26) — branch rebased onto current upstream `main`; upstream bot review (Copilot PR reviewer) addressed in follow-up commits 7ccd477ae (colon-separated mount-option lists redacted, regression tests) and 8ac616afd (gRPC round-trip regression test; the claimed transfer-proxy detail re-join was verified empirically and refuted for these error shapes — details serialize only leaf messages, where the paths do not live). Replies to review comments are the contributor's |
 
 **Remediation workflow (started 2026-12-24):** each finding gets its own fix branch
 (`security/fix/<id>-<slug>`) cut from `origin/main`, with a PR targeting the fork's `main`
 only (never upstream). The fix branches carry code + tests only; this status document is
-updated on `security/review-plan` with the PR reference. Fixes are proposed as hardening for
-unverified candidates: merging is the contributor's call. Phase V verification of both fixes
-is complete (14.4, 14.5): each PoC confirmed the behavior on the review HEAD and a `-fixed`
-VM variant (fix-branch worktree) confirmed the fix without regression.
+updated on `security/review-plan` with the PR reference. SR-1-001 remains an availability hardening
+proposal after sustained-load testing; SR-1-002 remains a hardening proposal. Phase V verification
+of both fixes is recorded in 14.4 and 14.5.
+
+**Upstreaming (2026-12-26/27, contributor decision):** both fix branches were rebased onto
+current upstream `main` (patch-identical to the Phase V-verified commits — verified via
+patch-id and tree comparison; SR-1-001 at 68fb60964, SR-1-002 at d932879f0) and opened
+upstream by the human contributor per CONTRIBUTING (PRs opened by a human):
+
+- [containerd/containerd#14888](https://github.com/containerd/containerd/pull/14888) — SR-1-002 redaction (opened 2026-12-26). Upstream bot review (Copilot) raised three comments: colon-separated mount-option lists leaked paths after the first (fixed in 7ccd477ae with regression tests using the real `mountAt` error format); daemon roots containing spaces (documented best-effort limitation — widening the match would redact media types/digests/URLs the tests deliberately protect); a claimed gRPC status-details round-trip re-joining unredacted paths (verified empirically and refuted — the transfer service never attaches details server-side, and `errorDetails` serializes only leaf messages; behavior pinned by the round-trip regression test in 8ac616afd). CI re-ran green on both follow-ups locally (build, vet, gofmt, tests, race, golangci-lint).
+- [containerd/containerd#14898](https://github.com/containerd/containerd/pull/14898) — SR-1-001 max-size label strip (opened 2026-12-27).
+
+Fork PRs #2/#3 remain as staging copies (same branch heads). Replies to upstream review
+comments are written by the contributor.
 
 ## 14. Phase V — deferred verification queue (plan decision D4)
 
@@ -326,8 +336,8 @@ never run). PoC harnesses with weaponizable payloads stay local/untracked per pl
 | ID | Item | Source | Why queued | Priority | Status |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | V-1 | gosec advisory run + triage | P0.7 / T8.1 | Tooling gap; advisory depth | — | **Done** (14.2) |
-| V-2 | SR-1-001 deep-dive: false-positive analysis + daemon PoC (erofs block-mode `max-size` annotation) | SR-1-001 | Open hardening finding; confirm reachability end-to-end | High | **Done** (14.5) — PoC-against-daemon done; fix branch verified |
-| V-3 | SR-1-002 deep-dive: daemon PoC (unpack error propagation to pull client) | SR-1-002 | Open hardening finding; confirm host-path disclosure end-to-end | High | **Done** (14.4) — PoC-against-daemon done; disclosure confirmed |
+| V-2 | SR-1-001 deep-dive: false-positive analysis + daemon PoC (erofs block-mode `max-size` annotation) | SR-1-001 | Image-controlled size finding; confirm reachability and impact end-to-end | High | **Done** (14.5) — ten delayed unrelated Pods evicted with `DiskPressure` on the review tree; ten succeeded with PR #2 in the matched window |
+| V-3 | SR-1-002 deep-dive: unpack error propagation through `ctr`, CRI, and Pod Events | SR-1-002 | Open hardening finding; confirm host-path disclosure to a tenant | High | **Done** (14.4) — live-daemon PoC confirmed through a regular Pod and namespace-limited service account; fix redaction verified |
 | V-4 | T9.2 empirical baseline: socket/state-dir/debug/metrics perms on a running daemon | T9.2 | Code-verified only; confirm runtime behavior | Medium | **Done** (14.3) — all checks pass |
 | V-5 | T7 streaming soak: concurrent exec/attach with goroutine dumps, diff for leaks | T7.1 | Static lifecycle audit only | Medium | **Done** (14.10) — 215 execs, delta-0 goroutines, no lingering frames |
 | V-6 | T5 socket reachability: hostNetwork pod reaching daemon socket / shim sockets | T5.1 | Code-verified only | Medium | **Done** (14.6) — all checks pass on a live daemon |
@@ -380,7 +390,7 @@ live filesystem. All 12 checks pass:
 Every code-verified T9.2 claim holds empirically on a running daemon (go1.27.4 build of the
 review HEAD). Serial-log evidence in the disposable VM; not retained.
 
-### 14.4 V-3: SR-1-002 unpack-error propagation — CONFIRMED (PoC against a running daemon)
+### 14.4 V-3: SR-1-002 unpack-error propagation to `ctr` — CONFIRMED (PoC against a running daemon)
 
 `nix run .#test-unpack-error-vm`. Fixture (deterministic, no network): a docker-archive
 image whose single layer contains a name-collision pair — regular file `SR_1_002_POC`
@@ -395,11 +405,12 @@ sha256:6cc1acc...) to overlayfs as "extract-... sha256:...": mount callback fail
 /var/lib/containerd/tmpmounts/containerd-mount2149231010/SR_1_002_POC: not a directory
 ```
 
-The host-internal layout (`/var/lib/containerd/tmpmounts/...`) is disclosed to the pull
-client, end to end. SR-1-002's PoC status moves from "Unverified candidate" to
-"PoC-against-daemon done" (class unchanged: Hardening; layout-only disclosure is below the
-vulnerability-candidate bar per TRIAGE_GUIDE section 1). Fix-branch verification runs the
-same flavor with `expectRedaction = true` (queued with PR #3 review).
+The host-internal layout (`/var/lib/containerd/tmpmounts/...`) is disclosed to the
+`ctr images import` client. SR-1-002's PoC status moves from "Unverified candidate" to
+"PoC-against-daemon done" for this client path (class unchanged: Hardening). Direct
+socket access is root-equivalent under TRIAGE_GUIDE section 2.1. The fix branch ran the
+same flavor with `expectRedaction = true`. Kubernetes tenant exposure was tested in the
+follow-up below.
 
 Observation from fixture construction (new, empirical): an entry named `../../../../X` is
 NOT rejected by the unpacker — `fs.RootPath` (vendored continuity) lexically collapses
@@ -431,39 +442,137 @@ ctr: ... mount callback failed on [redacted]/containerd-mount2609689435: mkparen
 Host layout redacted, offending entry named. The full unredacted error is still logged
 server-side. PR #3 head is now 209ae1aeb; contributor review still pending.
 
-### 14.5 V-2: SR-1-001 erofs block-mode max-size annotation — CONFIRMED (PoC against a running daemon) + fix branch verified
+**Kubernetes follow-up.** The single-node VM runs the daemon from the review tree,
+Kubernetes API server and kubelet, and a local CNI bridge. A service account limited to
+the `sr-review` namespace creates a regular Pod (no `hostNetwork`) from the crafted
+image and lists its Events. The review-tree Event includes
+`/var/lib/containerd/tmpmounts/containerd-mount.../SR_1_002_POC`; the PR #3 fix
+branch emits `[redacted]/SR_1_002_POC` instead. Both guests passed all VM sentinels:
+`/tmp/containerd-k8s-unpack-error-review-cni/serial.log` and
+`/tmp/containerd-k8s-unpack-error-fixed-cni/serial.log`. This confirms tenant-visible
+host layout disclosure and effective redaction. The Event contains no credentials or
+host file contents; the finding remains hardening under TRIAGE_GUIDE section 2.3.
 
-`nix run .#test-erofs-max-size-vm`. Guest: erofs snapshotter in block mode
-(`default_size = "16MiB"`, config-only; e2fsprogs on the daemon PATH; erofs/loop kernel
-modules). Fixture: an OCI-layout image (docker-archive drops layer annotations; OCI
-preserves them) whose single layer descriptor carries
-`containerd.io/snapshot/max-size: 999999999`. Three daemon-side observables:
+### 14.5 V-2: SR-1-001 EROFS block-mode max-size annotation — cross-Pod startup impact under sustained load
 
-| Check | Result | Meaning |
+The revised fixture carries a bounded `containerd.io/snapshot/max-size=67108864`
+layer-descriptor annotation. Each VM runs a daemon built from the selected source
+tree, with erofs block mode and a configured `16MiB` writable-image default.
+
+| Path | Review-tree result | Fix-branch result |
 | :-- | :-- | :-- |
-| IMPORT_UNPACKS | PASS | the annotated manifest imports and unpacks cleanly on block-mode erofs — the annotation alone is inert during extraction; the exposure is the label it leaves behind |
-| SNAPSHOT_EXISTS + LABEL_FROM_IMAGE | PASS | the committed layer snapshot carries the image-authored label alongside containerd's own: `containerd.io/snapshot.ref=...,containerd.io/snapshot/diff-id=...,containerd.io/snapshot/max-size=999999999` (read back with `ctr snapshot label <chain>`, which is Stat + print) |
-| DEFAULT_SIZE | PASS | a freshly prepared, unlabeled active snapshot advertises the CONFIGURED default: `X-containerd.mkfs.size=16777216` — the boundary that should be the only source |
-| MATERIALIZED_SIZE | PASS | after labeling an active snapshot (what the inherited image label does on every unpack-time active snapshot) and running `ctr snapshot mounts` (daemon-side mount-manager Activate), the mkfs transform (core/mount/manager/mkfs.go) created `rwlayer.img` of EXACTLY 999999999 bytes — the disk-exhaustion sink, end to end |
+| `ctr images import --snapshotter erofs` | Label retained on the committed snapshot; convert-mode unpack left no `rwlayer.img` | Label stripped; no `rwlayer.img` |
+| CRI `PullImage`, default transfer selection | Label retained; `diff applied mode=convert`; no `rwlayer.img` | Label stripped; no `rwlayer.img` |
+| CRI `PullImage`, `use_local_image_pull = true` | Label retained; one `rwlayer.img` of 67,108,864 logical bytes and 372,736 allocated bytes | Label stripped; one `rwlayer.img` of 16,777,216 logical bytes and 221,184 allocated bytes |
+| Regular Kubernetes Pod, `use_local_image_pull = true` | Four writable images appeared after the Pod: one 67,108,864 logical bytes (372,736 allocated), three at the 16 MiB default | All four new writable images were 16,777,216 logical bytes |
+| Explicit label on a separately prepared active snapshot | 80 MiB `rwlayer.img` materialized | Same; sanctioned label path preserved |
 
-Chain confirmed on the review HEAD: image layer annotation -> `FilterInheritedLabels` /
-`layerSnapshotLabels` -> committed-layer snapshot label -> `writableSize()` ->
-`X-containerd.mkfs.size` -> mkfs transform. Classification unchanged (Hardening,
-STORE-002-adjacent, non-default erofs block-mode config); reachability now empirically
-demonstrated rather than code-verified only.
+The earlier V-2 record incorrectly treated the separately labeled active snapshot
+as proof that image import alone allocated that size. The two convert-mode paths
+show it did not. The local CRI pull does allow image-authored metadata to choose
+the unpack-time writable-image size, but the measured image was sparse and did
+not exhaust the guest filesystem. At that stage the test showed size control but no disk-exhaustion impact;
+the later sustained-load follow-up below changed the assessment. Child snapshots do not inherit the committed layer's
+labels (`core/snapshots/storage/bolt.go`), so the record does not claim a larger
+container writable layer.
 
-**Fix-branch verification (PR #2, branch `security/fix/sr-1-001-unpack-max-size-label`).**
-Same flavor, `expectStripped = true` (app `test-erofs-max-size-vm-fixed`), daemon built
-from the fix branch (nix tree overlaid; worktree). ALL PASS: the image annotation no
-longer reaches snapshot metadata (no `max-size` label on the committed snapshot), the
-annotated image still imports and unpacks, and the sanctioned path is intact (default
-boundary + label->size->`rwlayer.img` at 999999999 bytes still works through explicit
-snapshot labels).
+Evidence: `/tmp/containerd-sr1001-no-mkfs/serial.log` (ctr import),
+`/tmp/containerd-sr1001-cri-default-asserted/serial.log` (default CRI),
+`/tmp/containerd-sr1001-cri-local-asserted/serial.log` (local CRI),
+`/tmp/containerd-sr1001-cri-default-fixed/serial.log` (fix branch, default CRI),
+`/tmp/containerd-sr1001-cri-local-fixed-asserted/serial.log` (fix branch, local CRI),
+`/tmp/containerd-k8s-erofs-review-cni/serial.log` (regular Pod), and
+`/tmp/containerd-k8s-erofs-fixed-cni-v2/serial.log` (regular Pod, fix branch).
+The Kubernetes guest uses a namespace-limited service account and local CNI bridge.
+The Pod-triggered size difference is confirmed; the sparse allocation still does not
+demonstrate disk exhaustion or daemon denial of service.
 
-Operational notes: `ctr snapshot ls` prints kind names capitalized (`Committed`) and
-parentless rows collapse to two fields (awk), the self-test needs `gawk` in
-runtimeInputs, and ctr exposes snapshot labels read-only via `ctr snapshot label <key>`
-(no args = Stat + print) — that is the read-back path the flavor uses.
+**Bounded-storage follow-up (2026-12-25).** A disposable Kubernetes VM mounted
+a 48 MiB volume at `/var/lib/containerd` and pulled a tiny crafted image whose
+layer-descriptor annotation requested a 1 GiB writable image. An unrelated Pod
+succeeded before the pull. On the review tree, the crafted pull created a
+1,073,741,824-byte logical `rwlayer.img` with 988,160 allocated bytes; the
+containerd filesystem used 12,256,256 of 41,921,536 bytes after the pull.
+The unrelated Pod still succeeded afterward. On the PR #2 fix branch, the
+image was 16 MiB logical, the filesystem used 12,574,720 bytes after the
+pull, and the unrelated Pod also succeeded. These runs did **not** demonstrate
+disk exhaustion or denial of service, and the fixed run used slightly more
+physical space in this setup. Evidence:
+`/tmp/containerd-k8s-erofs-bounded-review-final/serial.log` and
+`/tmp/containerd-k8s-erofs-bounded-fixed-final/serial.log`.
+
+**Dense-layer follow-up (2026-12-25).** A fixed-seed Python PRNG generated a
+deterministic 100 MiB non-sparse file inside the crafted OCI layer; the
+descriptor requested a 1 GiB EROFS writable image. With `/var/lib/containerd`
+on a 256 MiB guest volume, a regular Pod on the review tree triggered kernel
+`critical space allocation error` messages for the loop device while unpacking.
+The pull failed during EROFS conversion (`readdirent .: bad message`) after
+those block I/O errors. On the PR #2 fix branch, the same layer failed earlier
+with `no space left on device` while writing into the configured 16 MiB
+writable image; no outer-filesystem allocation error was observed. The
+unrelated Pod succeeded before and after the crafted pull on both branches.
+This is evidence of transient outer-disk pressure from image-controlled sizing,
+but not sustained daemon or node denial of service. Evidence:
+`/tmp/containerd-k8s-erofs-dense-review-final/serial.log` and
+`/tmp/containerd-k8s-erofs-dense-fixed-final/serial.log`.
+
+**Concurrent Pod follow-up (2026-12-25).** A Kubernetes VM submitted six
+additional Pods that repeatedly pulled the same crafted 100 MiB layer while
+three unrelated Pods pulled a separate image from another loopback registry.
+Kubelet parallel image pulls were enabled, and the VM sampled free space on
+the 256 MiB `/var/lib/containerd` volume during the test. On the review tree,
+the minimum observed available space was zero bytes and the kernel repeatedly
+reported loop-device allocation errors. All three unrelated Pods nevertheless
+started successfully. On the PR #2 fix tree, the minimum available space was
+76,877,824 bytes and all three unrelated Pods also started. A later unrelated
+Pod succeeded in both final runs. The proposed cross-Pod startup denial of
+service was **not demonstrated** by this workload. The free-space sample is a
+minimum over the run, so it does not establish that a victim pull was active
+at the exact instant space reached zero. Evidence:
+`/tmp/containerd-erofs-concurrent-review-v1/serial.log` and
+`/tmp/containerd-erofs-concurrent-fixed-v2/serial.log`.
+
+**Sustained-load follow-up (2026-12-25).** The Kubernetes VM served ten distinct
+100 MiB dense-layer digests on an isolated 2 GiB containerd filesystem. A
+namespace-limited service account created Pods through the Kubernetes API;
+it had no containerd socket access. Kubelet parallel image pulls were enabled.
+A burst-only test submitted ten crafted-image Pods alongside ten unrelated
+Pods. All ten unrelated Pods succeeded on both trees. The review tree briefly
+had zero free bytes, compared with a 784,986,112-byte minimum on PR #2.
+
+The 1,000-request test then submitted ten crafted-image Pods and ten unrelated
+Pods together, followed by one crafted-Pod request every 100 ms for 1,000
+requests. All 1,020 requests were accepted on both trees. Five of the initial
+ten unrelated Pods failed on the review tree with containerd-root `ENOSPC`
+errors in their Events; all ten succeeded on PR #2. Both trees later reached
+zero free bytes and a separate post-load control failed. This larger run also
+exhausted the original `/24` CNI address pool, so its later failures do not
+isolate the annotation effect.
+
+A corrected `/16` CNI test delayed ten unrelated Pods until request 250 of a
+350-request stream. At that point the review tree had 32,059,392 bytes free;
+all ten delayed Pods were evicted with `DiskPressure`. At the same point PR #2
+had 735,735,808 bytes free, and all ten delayed Pods completed successfully.
+All 370 requests were accepted on each tree. The fixed tree later also sampled
+zero free bytes and its separate post-load control failed. These results show
+that image-controlled sizing advances the point at which unrelated Pods
+encounter disk pressure in this opt-in configuration, and that PR #2 delays
+that pressure window. Both trees exhaust storage under continued Pod creation,
+so the load test does not establish a distinct denial-of-service exploit or a
+general disk-quota defense. The fixed comparison included console logging for the
+initrd activation unit after two earlier fixed-VM boots failed before
+containerd started; that logging change does not alter the containerd fix or
+the test workload.
+
+Evidence: `/tmp/containerd-erofs-burst-review-v1/serial.log`,
+`/tmp/containerd-erofs-burst-fixed-v1/serial.log`,
+`/tmp/containerd-erofs-flood-review-v1/serial.log`,
+`/tmp/containerd-erofs-flood-fixed-v1/serial.log`,
+`/tmp/containerd-erofs-window-review-v2/serial.log`, and
+`/tmp/containerd-erofs-window-fixed-debug/serial.log`. The corrected `/16`
+window test stayed below its address capacity; the original `/24` 1,000-request
+run also exhausted Pod IP addresses and cannot establish a sustained
+annotation-specific effect.
 
 ### 14.6 V-6: T5 socket reachability — PASS (CVE-2020-15257 posture on a live daemon)
 
@@ -640,21 +749,23 @@ now demonstrated end-to-end. No finding changes; T4 stands as recorded.
 
 All ten Phase V items (V-1 through V-10) are **Done** (14.2–14.11): every queue item has run
 to green against a daemon built from the review tree, with evidence directories and the
-flavor commands recorded above. The two open hardening findings (SR-1-001, SR-1-002) have
-confirmed PoCs and verified fix branches (PRs #2/#3, pending the contributor's review);
-no other finding changed classification as a result of Phase V.
+flavor commands recorded above. SR-1-001 and SR-1-002 remain hardening findings
+after the sustained-load follow-up. Both fix branches have behavioral verification.
+No other finding changed classification as a result of Phase V.
 
 ## 15. Summary report (plan deliverable D3)
 
 **Scope completed:** Phases 1-3 (code review tracks 1-9) against `origin/main` @ `d85114547`,
-with fix branches cut from `origin/main` and fork PRs opened for the two hardening findings.
-Phase V verification (VM/soak/PoC) remains deferred per plan decision D4. Windows was out of
+with fix branches cut from `origin/main` and fork PRs opened for both findings.
+Phase V VM verification is recorded in section 14. Windows was out of
 scope (D1).
 
-**Bottom line:** No vulnerability candidates. All 52 checklist items across the 9 tracks are
-Done. Eleven regression classes (10 in-tree fixes plus one class removed by deletion) verified
-present and effective. Two hardening findings (SR-1-001, SR-1-002) recorded with fork PRs #2
-and #3. One toolchain-upgrade recommendation (Go 1.27.5) recorded from govulncheck.
+**Current assessment:** SR-1-001 and SR-1-002 are hardening findings. The
+sustained-load test showed that PR #2 delays disk pressure, while both trees
+still exhausted storage. All 52 checklist items across the 9 tracks are Done.
+Eleven regression classes (10 in-tree fixes plus one class removed by deletion) were
+verified present and effective. Fixes are on fork PRs #2 and #3. One toolchain
+upgrade recommendation (Go 1.27.5) came from govulncheck.
 
 ### 15.1 Threat-model coverage matrix (all 25 threat IDs)
 
@@ -674,7 +785,7 @@ and #3. One toolchain-upgrade recommendation (Go 1.27.5) recorded from govulnche
 | RUN-006 (unaudited execs, Repudiation) | Shim events + NRI SO_PEERCRED logging verified | T5.4, T5.6 |
 | RUN-007 (env secrets leak, High) | By-design image config; spec handoff never rewrites security fields | T5.3 |
 | STORE-001 (unpack path traversal, Critical) | Unpack pipeline hardening verified; CVE-2025-47290 regression class absent | T1, T9.3 |
-| STORE-002 (disk exhaustion, Moderate) | One new hardening finding (SR-1-001, max-size label); bounded labels elsewhere | T1, T6.5 |
+| STORE-002 (disk exhaustion, Moderate) | SR-1-001: PR #2 delayed disk pressure in a matched VM run, but continued Pod creation exhausted storage on both trees; availability hardening | T1, T6.5 |
 | STORE-003 (image parser exploit, High) | Manifest/descriptor paths bounded; fuzz smokes pass | T1, T4 |
 | STORE-004 (registry MITM, High) | HTTPS-only screening (netpolicy/Callscreen), TLS verify, credential redaction | T4 |
 | STORE-005 (at-rest blob tampering, Non-Vuln) | Confirmed Non-Vuln; commit-time digest verification + fs-verity at publish | T6.6 |
@@ -682,7 +793,7 @@ and #3. One toolchain-upgrade recommendation (Go 1.27.5) recorded from govulnche
 | CRI-001 (CRI request DoS, High) | 7 regression classes verified fixed; streaming bounded | T2, T7 |
 | CRI-002 (volume/setuid bypass, High) | CVE-2022-23648 and CVE-2021-43816 fixes verified | T2.3, T2.4 |
 | CRI-003 (UID bypass, Moderate) | CVE-2024-40635 fix verified ([0, MaxInt32]) | T2.2 |
-| CRI-004 (image config as control input, Critical) | CVE-2026-53488 fix verified; SR-1-001 is the one new hardening instance in this class | T2.1, T1 |
+| CRI-004 (image config as control input, Critical) | CVE-2026-53488 fix verified; SR-1-001 is an image-descriptor-annotation hardening item | T2.1, T1 |
 | CRI-005 (checkpoint re-trust, Critical) | CRI restore surface removed from tree; all three CVE-2026-* sinks deleted | T3 |
 | TCB-001 (external plugins, Critical) | NRI socket root-only; vendor tree drift-free; govulncheck module graph clean | T5.4, T8 |
 
@@ -713,28 +824,33 @@ and #3. One toolchain-upgrade recommendation (Go 1.27.5) recorded from govulnche
 | go test -race (pkg/archive, core/unpack, core/diff, internal/cri server+io+opts, internal/netpolicy, core/remotes/docker, core/transfer) | All pass | T1, T2, T4, T7.1 |
 | go vet (touched packages) | Clean | fix branches |
 | Fuzz smokes (FuzzApply, FuzzImportIndex, FuzzParseHostsFile, FuzzFetcher, FuzzConvertManifest) | Pass | T1, T4 |
-| NixOS microvm harness (Phase V; 10 flavors — baseline, unpack-error + fixed variant, erofs-max-size + fixed variant, cri-socket-reachability, cri-spec-diff, cri-stream-soak, metadata-bomb, pull-escape, mock-registry) | All sentinel sets green; daemon built from the review tree (go 1.27.4, CGO off, in-tree vendor/) | sections 14.2–14.11 |
+| NixOS microvm harness (the original ten Phase V flavors plus Kubernetes Pod/Event variants for SR-1-001 and SR-1-002) | Original sentinel sets green; both Kubernetes variants and their fix-branch comparisons passed with a regular Pod and namespace-limited service account; daemon built from each source tree (go 1.27.4, CGO off, in-tree vendor/) | sections 14.2–14.11; Kubernetes follow-ups in 14.4–14.5 |
 
 ### 15.4 Findings table (provisional classification per TRIAGE_GUIDE.md)
 
 | ID | Title | Class | Status | Remediation |
 | :--- | :--- | :--- | :--- | :--- |
-| SR-1-001 | Image layer annotations under `containerd.io/snapshot/` can set the erofs writable-layer size cap (`max-size` label -> `X-containerd.mkfs.size`), enabling daemon-self disk exhaustion on erofs block-mode unpacks | Hardening (STORE-002 class) | Confirmed (V-2, 14.5); fix verified | Fork PR #2 (strip label in `layerSnapshotLabels`) |
-| SR-1-002 | Unpack error strings embed host-internal paths (snapshotter dirs) and propagate to pull clients (CRI `PullImage` -> Pod events) | Hardening (info disclosure, layout-only) | Confirmed (V-3, 14.4); fix verified | Fork PR #3 (redaction in `core/unpack`) |
+| SR-1-001 | Image layer `max-size` annotation controls EROFS unpack-time image size on optional local CRI pulls | Hardening (availability) | Ten delayed unrelated Pods evicted with `DiskPressure` on review tree, ten succeeded with PR #2 in matched `/16` CNI test; later saturation occurred even with fix (V-2, 14.5) | Upstream [PR #14898](https://github.com/containerd/containerd/pull/14898) (strip label in `layerSnapshotLabels`; fork PR #2 was the staging copy) |
+| SR-1-002 | Unpack error strings embed host-internal paths (snapshotter dirs) and reach a tenant-readable Pod Event | Hardening (info disclosure, layout-only) | Regular-Pod tenant disclosure confirmed (V-3, 14.4); fix redaction verified | Upstream [PR #14888](https://github.com/containerd/containerd/pull/14888) (redaction in `core/unpack`; fork PR #3 was the staging copy) |
 
 ### 15.5 Recommendations
 
 1. Rebuild/release from a Go toolchain >= 1.27.5 (all 6 reachable govulncheck findings close with it);
    optionally bump `golang.org/x/net` to v0.64.0 as defense-in-depth.
-2. Merge fork PRs #2 and #3 after human review (contributor's decision). Phase V is complete:
-   both PoCs confirmed the findings on the review HEAD (14.4, 14.5) and both fix branches were
-   verified to fix the behavior without regressing the sanctioned paths (14.4, 14.5 evidence:
-   `-fixed` VM variants).
-3. Phase V queue: **complete** (14.12) — all ten items green, including the streaming soak with
-   goroutine-dump diffing (14.10), the VM permission baseline (14.3), the CRI socket-reachability
-   audit (14.6), and the spec-diff translation checks (14.9). No finding changed classification.
-4. Consider upstreaming SR-1-002 (error redaction) and the SR-1-001 approach through the human
-   contributor, using the Phase V PoC evidence as the reproducer basis.
+2. Review SR-1-001 as availability hardening. The matched VM run showed ten
+   unrelated Pod evictions with `DiskPressure` on the review tree and ten
+   successes with fork PR #2, but both trees later exhausted storage (14.5).
+   Upstreamed by the contributor as upstream PR #14898 (2026-12-27); now
+   pending upstream maintainer review.
+3. Review SR-1-002 as a hardening proposal after human review. Its tenant-visible
+   path disclosure and redaction comparison remain as recorded in 14.4.
+   Upstreamed by the contributor as upstream PR #14888 (2026-12-26); upstream bot
+   review addressed in follow-up commits (see section 13 upstreaming note);
+   now pending upstream maintainer review — replies to review comments are
+   the contributor's.
+4. The original Phase V queue is complete (14.12). Continue treating the fixed-branch
+   zero-free-space sample and post-load failure as limits on PR #2, not proof of a
+   general disk-exhaustion defense.
 
 ---
 
